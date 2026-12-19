@@ -1,0 +1,18 @@
+<resources>
+    <string name="app_name">Sayan Keyboard</string>
+    <string name="ime_service_name">Sayan Keyboard</string>
+    <string name="subtype_en_us">English (QWERTY)</string>
+    <string name="subtype_bn_bd">বাংলা (Provat / Avro / National)</string>
+    <string name="subtype_banglish">Banglish (Smart Phonetic)</string>
+    <string name="subtype_hi_in">हिन्दी (Devanagari)</string>
+    <string name="subtype_ar">العربية (Arabic)</string>
+    <string name="ime_enable_title">Enable Sayan Keyboard</string>
+    <string name="ime_switch_title">Select Sayan Keyboard</string>
+    <string name="nav_studio">Studio</string>
+    <string name="nav_ai_lab">AI Lab</string>
+    <string name="nav_rag_agents">Memory &amp; Agents</string>
+    <string name="nav_customize">Customize</string>
+    <string name="privacy_incognito_banner">Incognito Mode Active — Zero learning &amp; cloud upload paused</string>
+    <string name="privacy_sensitive_banner">Sensitive input detected — Auto-masked &amp; kept local</string>
+    <string name="voice_permission_rationale">Sayan Keyboard requests microphone access only when you tap Voice Input.</string>
+</resources>

@@ -1,0 +1,6 @@
+{
+  "name": "Sayan Keyboard",
+  "description": "Sayan Keyboard: Next-generation privacy-first multilingual Android AI keyboard platform with 4-slot Bangla (Provat/Avro/National), English & Banglish typing, Gemini hybrid AI, Voice, Vision OCR, RAG memory, Agents, Engineering Mode, and AI Theme Studio.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

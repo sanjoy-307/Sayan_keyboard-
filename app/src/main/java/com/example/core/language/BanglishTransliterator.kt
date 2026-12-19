@@ -1,0 +1,433 @@
+package com.example.core.language
+
+/**
+ * Deterministic, ultra-fast offline Avro-style Banglish <-> Bangla transliteration engine.
+ * Supports:
+ * 1. Curated high-frequency Bangla words for exact natural spelling
+ * 2. Phonetic syllable state-machine for arbitrary unseen Banglish words
+ * 3. Reverse Bangla -> Banglish romanization
+ * 4. Mixed Banglish + English sentence smart conversion
+ */
+object BanglishTransliterator {
+
+    private val curatedWordMap = mapOf(
+        "ami" to "আমি",
+        "tumi" to "তুমি",
+        "apni" to "আপনি",
+        "amra" to "আমরা",
+        "tomra" to "তোমরা",
+        "tara" to "তারা",
+        "amar" to "আমার",
+        "tomar" to "তোমার",
+        "apnar" to "আপনার",
+        "amader" to "আমাদের",
+        "bangla" to "বাংলা",
+        "bangladesh" to "বাংলাদেশ",
+        "dhaka" to "ঢাকা",
+        "kolkata" to "কলকাতা",
+        "bhalo" to "ভালো",
+        "valo" to "ভালো",
+        "kemon" to "কেমন",
+        "achho" to "আছো",
+        "acho" to "আছো",
+        "achhi" to "আছি",
+        "achi" to "আছি",
+        "achen" to "আছেন",
+        "achhen" to "আছেন",
+        "dhonnobad" to "ধন্যবাদ",
+        "shuvo" to "শুভ",
+        "shuveccha" to "শুভেচ্ছা",
+        "sokal" to "সকাল",
+        "sokale" to "সকালে",
+        "bikal" to "বিকাল",
+        "rat" to "রাত",
+        "ratri" to "রাত্রি",
+        "ajke" to "আজকে",
+        "aj" to "আজ",
+        "kal" to "কাল",
+        "ekhon" to "এখন",
+        "kothay" to "কোথায়",
+        "kothai" to "কোথায়",
+        "keno" to "কেন",
+        "ki" to "কি",
+        "kee" to "কী",
+        "kivabe" to "কিভাবে",
+        "kibhabe" to "কীভাবে",
+        "kokhon" to "কখন",
+        "khub" to "খুব",
+        "sundor" to "সুন্দর",
+        "shundor" to "সুন্দর",
+        "hobe" to "হবে",
+        "hoyeche" to "হয়েছে",
+        "hoyechhe" to "হয়েছে",
+        "korbo" to "করব",
+        "korchi" to "করছি",
+        "korchhi" to "করছি",
+        "koro" to "করো",
+        "korun" to "করুন",
+        "pari" to "পারি",
+        "parbo" to "পারব",
+        "lagbe" to "লাগবে",
+        "chai" to "চাই",
+        "jao" to "যাও",
+        "jabo" to "যাব",
+        "asho" to "আসো",
+        "ashbo" to "আসব",
+        "dekha" to "দেখা",
+        "kotha" to "কথা",
+        "bondhu" to "বন্ধু",
+        "bhai" to "ভাই",
+        "vai" to "ভাই",
+        "apu" to "আপু",
+        "ma" to "মা",
+        "baba" to "বাবা",
+        "ghor" to "ঘর",
+        "bari" to "বাড়ি",
+        "kaj" to "কাজ",
+        "somoy" to "সময়",
+        "shomoy" to "সময়",
+        "din" to "দিন",
+        "bosor" to "বছর",
+        "bochor" to "বছর",
+        "manush" to "মানুষ",
+        "desh" to "দেশ",
+        "bhasha" to "ভাষা",
+        "vasa" to "ভাষা",
+        "mon" to "মন",
+        "prem" to "প্রেম",
+        "bhalobasha" to "ভালোবাসা",
+        "valobasha" to "ভালোবাসা",
+        "obostha" to "অবস্থা",
+        "khabar" to "খাবার",
+        "pani" to "পানি",
+        "jol" to "জল",
+        "cha" to "চা",
+        "boi" to "বই",
+        "lekha" to "লেখা",
+        "pora" to "পড়া",
+        "shona" to "শোনা",
+        "jana" to "জানা",
+        "jani" to "জানি",
+        "janina" to "জানিনা",
+        "na" to "না",
+        "ha" to "হ্যাঁ",
+        "hya" to "হ্যাঁ",
+        "ji" to "জ্বী",
+        "to" to "তো",
+        "ebong" to "এবং",
+        "ar" to "আর",
+        "kintu" to "কিন্তু",
+        "tobe" to "তবে",
+        "jodi" to "যদি",
+        "tahole" to "তাহলে",
+        "jonno" to "জন্য",
+        "sathe" to "সাথে",
+        "shathe" to "সাথে",
+        "theke" to "থেকে",
+        "diye" to "দিয়ে",
+        "niye" to "নিয়ে",
+        "kore" to "করে",
+        "bole" to "বলে",
+        "chilo" to "ছিল",
+        "chhilo" to "ছিল",
+        "ekta" to "একটা",
+        "akta" to "একটা",
+        "onek" to "অনেক",
+        "sob" to "সব",
+        "shob" to "সব",
+        "kichu" to "কিছু",
+        "kichhu" to "কিছু",
+        "notun" to "নতুন",
+        "puraton" to "পুরাতন",
+        "boro" to "বড়",
+        "choto" to "ছোট",
+        "chhoto" to "ছোট",
+        "koto" to "কত",
+        "joto" to "যত",
+        "moto" to "মত",
+        "hoto" to "হত",
+        "gelo" to "গেল",
+        "elo" to "এলো",
+        "hocche" to "হচ্ছে",
+        "hochhe" to "হচ্ছে",
+        "hoye" to "হয়ে",
+        "korlam" to "করলাম",
+        "bollam" to "বললাম",
+        "dilam" to "দিলাম",
+        "nilam" to "নিলাম",
+        "bujhlam" to "বুঝলাম",
+        "thake" to "থাকে",
+        "thakbo" to "থাকব",
+        "tader" to "তাদের",
+        "amake" to "আমাকে",
+        "tomake" to "তোমাকে",
+        "apnake" to "আপনাকে",
+        "parina" to "পারিনা",
+        "ashchi" to "আসছি",
+        "aschi" to "আসছি",
+        "jacchi" to "যাচ্ছি",
+        "khacchi" to "খাচ্ছি",
+        "kortechi" to "করতেছি",
+        "kortesi" to "করতেছি",
+        "bolchi" to "বলছি",
+        "boltesi" to "বলতেছি",
+        "parchi" to "পারছি",
+        "bujhchi" to "বুঝছি",
+        "amr" to "আমার",
+        "kmn" to "কেমন",
+        "kno" to "কেন",
+        "vlo" to "ভালো",
+        "sobai" to "সবাই",
+        "shobai" to "সবাই"
+    )
+
+    private val consonants = listOf(
+        "chh" to "ছ", "kh" to "খ", "gh" to "ঘ", "ng" to "ঙ",
+        "ch" to "চ", "jh" to "ঝ", "th" to "থ", "dh" to "ধ",
+        "ph" to "ফ", "bh" to "ভ", "sh" to "শ", "Sh" to "ষ",
+        "Th" to "ঠ", "Dh" to "ঢ", "Rh" to "ঢ়", "NG" to "ঞ",
+        "k" to "ক", "g" to "গ", "c" to "চ", "j" to "জ",
+        "T" to "ট", "D" to "ড", "N" to "ণ", "t" to "ত",
+        "d" to "দ", "n" to "ন", "p" to "প", "f" to "ফ",
+        "b" to "ব", "v" to "ভ", "m" to "ম", "z" to "য",
+        "y" to "য়", "r" to "র", "l" to "ল", "s" to "স",
+        "h" to "হ", "R" to "ড়", "w" to "ও"
+    )
+
+    private val independentVowels = listOf(
+        "ou" to "ঔ", "oi" to "ঐ", "aa" to "আ", "ee" to "ঈ",
+        "oo" to "ঊ", "ri" to "ঋ", "a" to "অ", "A" to "আ",
+        "i" to "ই", "I" to "ঈ", "u" to "উ", "U" to "ঊ",
+        "e" to "এ", "E" to "এ", "o" to "ও", "O" to "ও"
+    )
+
+    private val vowelKars = listOf(
+        "ou" to "ৌ", "oi" to "ৈ", "aa" to "া", "ee" to "ী",
+        "oo" to "ূ", "ri" to "ৃ", "a" to "া", "A" to "া",
+        "i" to "ি", "I" to "ী", "u" to "ু", "U" to "ূ",
+        "e" to "ে", "E" to "ে", "o" to "ো", "O" to "ো"
+    )
+
+    private val banglaDigits = mapOf(
+        '0' to '০', '1' to '১', '2' to '২', '3' to '৩', '4' to '৪',
+        '5' to '৫', '6' to '৬', '7' to '৭', '8' to '৮', '9' to '৯'
+    )
+
+    private val commonEnglishWords = setOf(
+        "the", "is", "are", "was", "were", "and", "or", "but", "for", "with",
+        "office", "meeting", "project", "email", "message", "please", "thank",
+        "thanks", "sorry", "hello", "hi", "bye", "ok", "okay", "yes", "no",
+        "good", "morning", "night", "today", "tomorrow", "file", "send",
+        "call", "phone", "app", "android", "keyboard", "smart", "important",
+        "update", "check", "report", "system", "code", "test", "work", "home",
+        "data", "center", "centre", "transformer", "generator", "breaker",
+        "switchgear", "server", "network", "router", "voltage", "current",
+        "power", "factor", "load", "phase", "panel", "cable", "battery",
+        "inverter", "cooling", "rack", "alarm", "fault", "maintenance",
+        "backup", "status", "engineer", "client", "manager", "team",
+        "submit", "review", "yesterday", "document", "image", "camera",
+        "video", "audio", "movie", "speaker", "subtitle", "translate",
+        "translation", "language", "voice", "bluetooth", "settings",
+        "privacy", "security", "password", "calculator", "clipboard"
+    )
+
+    private val acronymRegex = Regex("^[A-Z]{2,6}$")
+
+    fun isLikelyEnglishWord(word: String): Boolean =
+        word.lowercase() in commonEnglishWords || acronymRegex.matches(word)
+
+    fun transliterateWord(word: String): String {
+        if (word.isBlank()) return word
+        val trimmed = word.trim()
+        val lower = trimmed.lowercase()
+        curatedWordMap[lower]?.let { return it }
+
+        val sb = StringBuilder()
+        var idx = 0
+        var prevWasConsonant = false
+
+        while (idx < trimmed.length) {
+            val ch = trimmed[idx]
+
+            // Digits
+            banglaDigits[ch]?.let {
+                sb.append(it)
+                idx++
+                prevWasConsonant = false
+                continue
+            }
+
+            // Preserve decimal point when followed by a digit (e.g. 3.14 -> ৩.১৪, .5 -> .৫),
+            // while trailing sentence periods (e.g. 2026.) still convert to Bangla dari ।
+            if (ch == '.') {
+                val nextDigit = idx + 1 < trimmed.length && trimmed[idx + 1].isDigit()
+                sb.append(if (nextDigit) '.' else '।')
+                idx++
+                prevWasConsonant = false
+                continue
+            }
+            if (!ch.isLetter()) {
+                sb.append(ch)
+                idx++
+                prevWasConsonant = false
+                continue
+            }
+
+            // Special nasal / visarga markers
+            if (ch == '^') {
+                sb.append('ঁ')
+                idx++
+                prevWasConsonant = false
+                continue
+            }
+            if (ch == ':' && prevWasConsonant) {
+                sb.append('ঃ')
+                idx++
+                prevWasConsonant = false
+                continue
+            }
+
+            // Match consonant first
+            val matchedConsonant = consonants.firstOrNull { (roman, _) ->
+                trimmed.regionMatches(idx, roman, 0, roman.length, ignoreCase = false)
+            } ?: consonants.firstOrNull { (roman, _) ->
+                trimmed.regionMatches(idx, roman, 0, roman.length, ignoreCase = true)
+            }
+
+            if (matchedConsonant != null) {
+                val (roman, bangla) = matchedConsonant
+                // Check for conjuncts (consonant immediately following consonant without vowel)
+                if (prevWasConsonant && roman != "y" && roman != "w") {
+                    // Add hasanta for typical conjunct pairs if not final
+                    if (idx + roman.length < trimmed.length && sb.isNotEmpty()) {
+                        val lastChar = sb.last()
+                        if (lastChar in '\u0995'..'\u09B9' && roman in setOf("r", "l", "t", "d", "k", "p", "m", "n", "s")) {
+                            sb.append('্')
+                        }
+                    }
+                }
+                sb.append(bangla)
+                idx += roman.length
+                prevWasConsonant = true
+                continue
+            }
+
+            // Match vowel
+            val vowelList = if (prevWasConsonant) vowelKars else independentVowels
+            val matchedVowel = vowelList.firstOrNull { (roman, _) ->
+                trimmed.regionMatches(idx, roman, 0, roman.length, ignoreCase = false)
+            } ?: vowelList.firstOrNull { (roman, _) ->
+                trimmed.regionMatches(idx, roman, 0, roman.length, ignoreCase = true)
+            }
+
+            if (matchedVowel != null) {
+                val (roman, bangla) = matchedVowel
+                // Inherent 'o' after consonant doesn't add 'ো' unless explicit 'o' or 'O'
+                if (!(prevWasConsonant && roman == "o" && idx + 1 == trimmed.length)) {
+                    sb.append(bangla)
+                } else if (prevWasConsonant && roman == "o") {
+                    // Keep natural inherent vowel or explicit o-kar when helpful
+                    sb.append(bangla)
+                }
+                idx += roman.length
+                prevWasConsonant = false
+                continue
+            }
+
+            sb.append(ch)
+            idx++
+            prevWasConsonant = false
+        }
+        return sb.toString()
+    }
+
+    private val urlOrEmailRegex = Regex("""^(https?://\S+|www\.\S+|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})$""", RegexOption.IGNORE_CASE)
+    private val ipOrTechTokenRegex = Regex("""^(\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?|[@#][A-Za-z0-9._-]+)$""")
+
+    /**
+     * Converts a mixed Banglish sentence while preserving emails, URLs, IP addresses, paths, handles, code tokens, decimals, and known English words.
+     */
+    fun transliterateSentence(sentence: String, preserveEnglishWords: Boolean = true): String {
+        if (sentence.isBlank()) return sentence
+        val parts = Regex("""(\s+|\S+)""").findAll(sentence)
+        val out = StringBuilder()
+        for (partMatch in parts) {
+            val chunk = partMatch.value
+            if (chunk.isBlank() ||
+                urlOrEmailRegex.matches(chunk) ||
+                ipOrTechTokenRegex.matches(chunk) ||
+                '/' in chunk ||
+                '\\' in chunk ||
+                '_' in chunk
+            ) {
+                out.append(chunk)
+                continue
+            }
+            val subTokens = Regex("([A-Za-z0-9^:]+(?:\\.[0-9]+)*|[^A-Za-z0-9^:]+)").findAll(chunk)
+            for (match in subTokens) {
+                val token = match.value
+                if (token.first().isLetter()) {
+                    if (preserveEnglishWords && isLikelyEnglishWord(token)) {
+                        out.append(token)
+                    } else {
+                        out.append(transliterateWord(token))
+                    }
+                } else if (token.any { it.isDigit() } && '.' in token) {
+                    out.append(token) // Preserve decimals like 3.14 cleanly
+                } else {
+                    out.append(token)
+                }
+            }
+        }
+        return out.toString()
+    }
+
+    private val reverseMap = mapOf(
+        "অ" to "o", "আ" to "a", "ই" to "i", "ঈ" to "ee", "উ" to "u", "ঊ" to "oo",
+        "ঋ" to "ri", "এ" to "e", "ঐ" to "oi", "ও" to "o", "ঔ" to "ou",
+        "া" to "a", "ি" to "i", "ী" to "ee", "ু" to "u", "ূ" to "oo",
+        "ৃ" to "ri", "ে" to "e", "ৈ" to "oi", "ো" to "o", "ৌ" to "ou",
+        "ক" to "k", "খ" to "kh", "গ" to "g", "ঘ" to "gh", "ঙ" to "ng",
+        "চ" to "ch", "ছ" to "chh", "জ" to "j", "ঝ" to "jh", "ঞ" to "n",
+        "ট" to "t", "ঠ" to "th", "ড" to "d", "ঢ" to "dh", "ণ" to "n",
+        "ত" to "t", "থ" to "th", "দ" to "d", "ধ" to "dh", "ন" to "n",
+        "প" to "p", "ফ" to "ph", "ব" to "b", "ভ" to "bh", "ম" to "m",
+        "য" to "j", "র" to "r", "ল" to "l", "শ" to "sh", "ষ" to "sh",
+        "স" to "s", "হ" to "h", "ড়" to "r", "ঢ়" to "rh", "য়" to "y",
+        "ৎ" to "t", "ং" to "ng", "ঃ" to "h", "ঁ" to "", "্" to "",
+        "০" to "0", "১" to "1", "২" to "2", "৩" to "3", "৪" to "4",
+        "৫" to "5", "৬" to "6", "৭" to "7", "৮" to "8", "৯" to "9",
+        "।" to "."
+    )
+
+    fun toBanglish(banglaText: String): String {
+        if (banglaText.isBlank()) return banglaText
+        val sb = StringBuilder()
+        var i = 0
+        while (i < banglaText.length) {
+            val twoChar = if (i + 2 <= banglaText.length) banglaText.substring(i, i + 2) else ""
+            val twoMapped = if (twoChar.isNotEmpty()) reverseMap[twoChar] else null
+            if (twoMapped != null) {
+                sb.append(twoMapped)
+                i += 2
+                continue
+            }
+            val ch = banglaText[i]
+            val mapped = reverseMap[ch.toString()]
+            if (mapped != null) {
+                sb.append(mapped)
+                // Insert inherent 'o' if consonant is followed by another consonant (not hasanta/kar)
+                if (ch in '\u0995'..'\u09B9' && i + 1 < banglaText.length) {
+                    val next = banglaText[i + 1]
+                    if (next in '\u0995'..'\u09B9') {
+                        sb.append('o')
+                    }
+                }
+            } else {
+                sb.append(ch)
+            }
+            i++
+        }
+        return sb.toString()
+    }
+}

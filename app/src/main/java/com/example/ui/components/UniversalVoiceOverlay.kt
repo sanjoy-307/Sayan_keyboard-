@@ -1,0 +1,610 @@
+package com.example.ui.components
+
+import android.Manifest
+import android.content.pm.PackageManager
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Language
+import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.Subtitles
+import androidx.compose.material.icons.filled.SwapHoriz
+import androidx.compose.material.icons.filled.Translate
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.core.universalvoice.ConversationDirection
+import com.example.core.universalvoice.MovieOutputMode
+import com.example.core.universalvoice.TranslationRetention
+import com.example.core.universalvoice.UniversalVoiceLanguages
+import com.example.core.universalvoice.UniversalVoiceMode
+import com.example.core.universalvoice.UniversalVoiceScenario
+import com.example.core.universalvoice.UniversalVoiceStatus
+import com.example.core.universalvoice.VoiceProfile
+import com.example.ui.LipiStudioViewModel
+import kotlin.math.roundToInt
+
+/**
+ * Lightweight, theme-aware Live Translation Overlay & draggable Floating Bubble (🌍 S).
+ * Runs inside the app window without requiring invasive SYSTEM_ALERT_WINDOW permissions.
+ */
+@Composable
+fun BoxScope.UniversalVoiceFloatingHost(
+    viewModel: LipiStudioViewModel,
+    onOpenSettingsTab: () -> Unit,
+    onOpenCameraOcrTab: () -> Unit
+) {
+    val context = LocalContext.current
+    val prefs by viewModel.preferences.collectAsStateWithLifecycle()
+    val uvState by viewModel.universalVoiceState.collectAsStateWithLifecycle()
+    val kbState by viewModel.keyboardUiState.collectAsStateWithLifecycle()
+    var showFullDialog by remember { mutableStateOf(false) }
+
+    val micLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            viewModel.universalVoiceEngine.beginExplicitListening(
+                hostPackageName = kbState.hostPackageName,
+                isPasswordProtected = kbState.isPasswordProtected,
+                hasMicPermission = true
+            )
+        }
+    }
+
+    // 1. Live Subtitle Overlay (when enabled and active)
+    AnimatedVisibility(
+        visible = prefs.uvSubtitleEnabled &&
+            uvState.status == UniversalVoiceStatus.TRANSLATING &&
+            (uvState.lastOriginalText.isNotBlank() || uvState.lastTranslatedText.isNotBlank()),
+        modifier = Modifier
+            .align(Alignment.TopCenter)
+            .padding(top = 12.dp, start = 16.dp, end = 16.dp)
+    ) {
+        Surface(
+            shape = RoundedCornerShape(16.dp),
+            color = MaterialTheme.colorScheme.surface.copy(alpha = 0.92f),
+            tonalElevation = 6.dp,
+            shadowElevation = 6.dp,
+            modifier = Modifier
+                .widthIn(max = 560.dp)
+                .fillMaxWidth()
+                .testTag("uv_live_subtitle_overlay")
+        ) {
+            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "${uvState.detectedSourceLanguage.flag} ${uvState.activeSpeakerLabel} • ${uvState.detectedSourceLanguage.displayName}",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.primary,
+                        fontWeight = FontWeight.Bold
+                    )
+                    IconButton(onClick = { viewModel.updatePrefs { it.copy(uvSubtitleEnabled = false) } }) {
+                        Icon(Icons.Default.Close, contentDescription = "Hide Subtitle Overlay", modifier = Modifier.size(18.dp))
+                    }
+                }
+                Text(
+                    text = uvState.lastOriginalText,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+                val targetRtl = if (uvState.activeDirection == ConversationDirection.USER_TO_OTHER) {
+                    uvState.otherLanguage.isRtl
+                } else uvState.preferredLanguage.isRtl
+                CompositionLocalProvider(
+                    LocalLayoutDirection provides if (targetRtl) LayoutDirection.Rtl else LayoutDirection.Ltr
+                ) {
+                    Text(
+                        text = "${uvState.preferredLanguage.flag} ${uvState.lastTranslatedText}",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            }
+        }
+    }
+
+    // 2. Draggable Floating Translation Bubble (🌍 S)
+    if (prefs.uvFloatingBubbleEnabled) {
+        var offsetX by remember { mutableFloatStateOf(0f) }
+        var offsetY by remember { mutableFloatStateOf(0f) }
+
+        Column(
+            modifier = Modifier
+                .align(Alignment.CenterEnd)
+                .padding(end = 12.dp)
+                .offset { IntOffset(offsetX.roundToInt(), offsetY.roundToInt()) }
+                .pointerInput(Unit) {
+                    detectDragGestures { change, dragAmount ->
+                        change.consume()
+                        offsetX += dragAmount.x
+                        offsetY += dragAmount.y
+                    }
+                },
+            horizontalAlignment = Alignment.End,
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            AnimatedVisibility(visible = uvState.floatingBubbleExpanded) {
+                Surface(
+                    shape = RoundedCornerShape(18.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    shadowElevation = 8.dp,
+                    modifier = Modifier.testTag("uv_bubble_menu")
+                ) {
+                    Column(modifier = Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(
+                            text = "${uvState.status.badgeDot} Sayan Universal Voice",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(horizontal = 6.dp)
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            IconButton(onClick = {
+                                val granted = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+                                if (granted) {
+                                    viewModel.universalVoiceEngine.beginExplicitListening(
+                                        hostPackageName = kbState.hostPackageName,
+                                        isPasswordProtected = kbState.isPasswordProtected,
+                                        hasMicPermission = true
+                                    )
+                                } else {
+                                    micLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                }
+                            }) {
+                                Icon(Icons.Default.Mic, contentDescription = "Listen")
+                            }
+                            IconButton(onClick = { showFullDialog = true }) {
+                                Icon(Icons.Default.Translate, contentDescription = "Translate")
+                            }
+                            IconButton(onClick = { viewModel.updatePrefs { it.copy(uvSubtitleEnabled = !it.uvSubtitleEnabled) } }) {
+                                Icon(Icons.Default.Subtitles, contentDescription = "Subtitle")
+                            }
+                            IconButton(onClick = {
+                                val nextDir = if (uvState.activeDirection == ConversationDirection.USER_TO_OTHER) {
+                                    ConversationDirection.OTHER_TO_USER
+                                } else ConversationDirection.USER_TO_OTHER
+                                viewModel.universalVoiceEngine.setDirection(nextDir)
+                            }) {
+                                Icon(Icons.Default.SwapHoriz, contentDescription = "Two-Way")
+                            }
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            IconButton(onClick = { showFullDialog = true }) {
+                                Icon(Icons.Default.Language, contentDescription = "Language")
+                            }
+                            IconButton(onClick = {
+                                viewModel.universalVoiceEngine.setBubbleExpanded(false)
+                                onOpenSettingsTab()
+                            }) {
+                                Icon(Icons.Default.Settings, contentDescription = "Settings")
+                            }
+                            IconButton(onClick = { viewModel.universalVoiceEngine.stopSession() }) {
+                                Icon(Icons.Default.Stop, contentDescription = "Stop")
+                            }
+                            IconButton(onClick = { viewModel.toggleFloatingTranslateBubble(false) }) {
+                                Icon(Icons.Default.Close, contentDescription = "Dismiss Bubble")
+                            }
+                        }
+                    }
+                }
+            }
+
+            Box(
+                modifier = Modifier
+                    .size(54.dp)
+                    .shadow(8.dp, CircleShape)
+                    .clip(CircleShape)
+                    .background(MaterialTheme.colorScheme.primary)
+                    .clickable {
+                        viewModel.universalVoiceEngine.setBubbleExpanded(!uvState.floatingBubbleExpanded)
+                    }
+                    .testTag("uv_floating_bubble"),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = "🌍S",
+                    color = MaterialTheme.colorScheme.onPrimary,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+        }
+    }
+
+    if (showFullDialog) {
+        UniversalVoiceHomeDialog(
+            viewModel = viewModel,
+            onDismiss = { showFullDialog = false },
+            onOpenCameraOcrTab = {
+                showFullDialog = false
+                onOpenCameraOcrTab()
+            }
+        )
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun UniversalVoiceHomeDialog(
+    viewModel: LipiStudioViewModel,
+    onDismiss: () -> Unit,
+    onOpenCameraOcrTab: () -> Unit
+) {
+    val context = LocalContext.current
+    val prefs by viewModel.preferences.collectAsStateWithLifecycle()
+    val uvState by viewModel.universalVoiceState.collectAsStateWithLifecycle()
+    val kbState by viewModel.keyboardUiState.collectAsStateWithLifecycle()
+    var inputDraft by remember { mutableStateOf("") }
+
+    val micLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            viewModel.universalVoiceEngine.beginExplicitListening(
+                hostPackageName = kbState.hostPackageName,
+                isPasswordProtected = kbState.isPasswordProtected,
+                hasMicPermission = true
+            )
+        }
+    }
+
+    Dialog(onDismissRequest = onDismiss) {
+        Card(
+            shape = RoundedCornerShape(22.dp),
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+            modifier = Modifier
+                .fillMaxWidth()
+                .widthIn(max = 580.dp)
+                .heightIn(max = 640.dp)
+        ) {
+            Column(
+                modifier = Modifier
+                    .padding(16.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("🌍 Sayan Universal Voice", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                    IconButton(onClick = onDismiss) {
+                        Icon(Icons.Default.Close, contentDescription = "Close")
+                    }
+                }
+
+                Text(
+                    "${uvState.status.badgeDot} ${uvState.status.label}  •  ${uvState.capability.level.badge}",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.primary
+                )
+
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    UniversalVoiceMode.entries.forEach { m ->
+                        FilterChip(
+                            selected = uvState.mode == m,
+                            onClick = { viewModel.setUniversalVoiceMode(m) },
+                            label = { Text(m.label) }
+                        )
+                    }
+                }
+
+                if (uvState.mode == UniversalVoiceMode.MANUAL) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        UniversalVoiceScenario.entries.forEach { scenario ->
+                            FilterChip(
+                                selected = uvState.scenario == scenario,
+                                onClick = {
+                                    val granted = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+                                    viewModel.selectUvScenario(scenario, granted)
+                                    if (scenario == UniversalVoiceScenario.CAMERA_CONVERSATION) {
+                                        onOpenCameraOcrTab()
+                                    }
+                                },
+                                label = { Text("${scenario.emoji} ${scenario.label}") }
+                            )
+                        }
+                    }
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceContainerHighest,
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(uvState.capability.headline, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
+                            Text(uvState.capability.detail, style = MaterialTheme.typography.bodySmall)
+                            Text(uvState.capability.recommendedAlternative, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
+                        }
+                    }
+                } else {
+                    Text("Preferred Language", style = MaterialTheme.typography.labelLarge)
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        UniversalVoiceLanguages.all.take(8).forEach { lang ->
+                            FilterChip(
+                                selected = prefs.uvPreferredLanguageCode == lang.code,
+                                onClick = { viewModel.setUvPreferredLanguage(lang.code) },
+                                label = { Text("${lang.flag} ${lang.nativeName}") }
+                            )
+                        }
+                    }
+                }
+
+                OutlinedTextField(
+                    value = inputDraft,
+                    onValueChange = { inputDraft = it },
+                    label = { Text("Speak or type phrase to translate") },
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    Button(
+                        onClick = {
+                            val granted = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+                            if (granted) {
+                                viewModel.universalVoiceEngine.beginExplicitListening(
+                                    hostPackageName = kbState.hostPackageName,
+                                    isPasswordProtected = kbState.isPasswordProtected,
+                                    hasMicPermission = true
+                                )
+                            } else {
+                                micLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                            }
+                        },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Default.Mic, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Listen")
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            viewModel.universalVoiceEngine.translateUtterance(
+                                rawText = inputDraft,
+                                speakResult = true,
+                                isPasswordProtected = kbState.isPasswordProtected
+                            )
+                            inputDraft = ""
+                        },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Default.Translate, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Translate")
+                    }
+                }
+
+                if (uvState.isTranslatingChunk) {
+                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                }
+                if (uvState.lastTranslatedText.isNotBlank()) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.5f),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.padding(10.dp)) {
+                            Text(uvState.lastOriginalText, style = MaterialTheme.typography.bodySmall)
+                            Spacer(Modifier.height(4.dp))
+                            Text(uvState.lastTranslatedText, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Reusable Settings & Privacy configuration card embedded in CustomizePrivacyScreen & AI Lab.
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun UniversalVoiceSettingsCard(
+    viewModel: LipiStudioViewModel,
+    modifier: Modifier = Modifier
+) {
+    val prefs by viewModel.preferences.collectAsStateWithLifecycle()
+    val uvState by viewModel.universalVoiceState.collectAsStateWithLifecycle()
+    val myLangs = remember(prefs.uvMyLanguagesCsv) {
+        prefs.uvMyLanguagesCsv.split(",").map { it.trim() }.filter { it.isNotEmpty() }.toSet()
+    }
+
+    Card(
+        shape = RoundedCornerShape(18.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        modifier = modifier.fillMaxWidth()
+    ) {
+        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Text("🌍 Sayan Universal Voice & Privacy", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+            Text(
+                "No silent/always-on microphone capture. Raw audio is never stored. Sensitive fields are strictly blocked.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("Floating Translation Bubble (🌍 S)", style = MaterialTheme.typography.bodyMedium)
+                Switch(
+                    checked = prefs.uvFloatingBubbleEnabled,
+                    onCheckedChange = { viewModel.toggleFloatingTranslateBubble(it) },
+                    modifier = Modifier.testTag("uv_settings_bubble_switch")
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("Live Subtitle Overlay", style = MaterialTheme.typography.bodyMedium)
+                Switch(
+                    checked = prefs.uvSubtitleEnabled,
+                    onCheckedChange = { v -> viewModel.updatePrefs { it.copy(uvSubtitleEnabled = v) } }
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("Two-Way Translation", style = MaterialTheme.typography.bodyMedium)
+                Switch(
+                    checked = prefs.uvTwoWayEnabled,
+                    onCheckedChange = { v -> viewModel.updatePrefs { it.copy(uvTwoWayEnabled = v) } }
+                )
+            }
+
+            Text("My Languages (⭐ Preferred: ${UniversalVoiceLanguages.byCode(prefs.uvPreferredLanguageCode).nativeName})", style = MaterialTheme.typography.labelLarge)
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                UniversalVoiceLanguages.all.forEach { lang ->
+                    FilterChip(
+                        selected = lang.code in myLangs,
+                        onClick = { viewModel.toggleUvMyLanguage(lang.code) },
+                        label = { Text("${lang.flag} ${lang.displayName}") }
+                    )
+                }
+            }
+
+            Text("Translation Voice Profile", style = MaterialTheme.typography.labelLarge)
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                VoiceProfile.entries.forEach { profile ->
+                    FilterChip(
+                        selected = prefs.uvVoiceProfile == profile,
+                        onClick = { viewModel.setUvVoiceProfile(profile) },
+                        label = { Text(profile.label) }
+                    )
+                }
+            }
+
+            Text("Voice Speed", style = MaterialTheme.typography.labelLarge)
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                listOf(0.8f, 1.0f, 1.2f, 1.5f).forEach { speed ->
+                    FilterChip(
+                        selected = kotlin.math.abs(prefs.uvVoiceSpeed - speed) < 0.05f,
+                        onClick = { viewModel.setUvVoiceSpeed(speed) },
+                        label = { Text("${speed}x") }
+                    )
+                }
+            }
+
+            Text("Movie / Video Output", style = MaterialTheme.typography.labelLarge)
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                MovieOutputMode.entries.forEach { mode ->
+                    FilterChip(
+                        selected = prefs.uvMovieOutputMode == mode,
+                        onClick = { viewModel.setUvMovieOutputMode(mode) },
+                        label = { Text(mode.label) }
+                    )
+                }
+            }
+
+            Text("Translation History Retention", style = MaterialTheme.typography.labelLarge)
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                TranslationRetention.entries.forEach { ret ->
+                    FilterChip(
+                        selected = prefs.uvHistoryRetention == ret,
+                        onClick = { viewModel.setUvHistoryRetention(ret) },
+                        label = { Text(ret.label) }
+                    )
+                }
+            }
+
+            if (uvState.savedSessionHistory.isNotEmpty()) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("Encrypted Sessions (${uvState.savedSessionHistory.size})", style = MaterialTheme.typography.labelLarge)
+                    OutlinedButton(onClick = { viewModel.universalVoiceEngine.deleteSessionHistory(null) }) {
+                        Icon(Icons.Default.Delete, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Clear All")
+                    }
+                }
+            }
+        }
+    }
+}
