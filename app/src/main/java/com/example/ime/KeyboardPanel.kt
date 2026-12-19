@@ -13,6 +13,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.horizontalScroll
@@ -63,7 +65,10 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -847,35 +852,70 @@ private fun KeyGridLetters(
                     }
 
                     if (rowIdx == 2) {
-                        var backspaceDrag by remember { mutableFloatStateOf(0f) }
+                        val backspaceScope = rememberCoroutineScope()
                         Box(
                             modifier = Modifier
                                 .weight(1.4f)
                                 .height(keyHeight)
                                 .keyChrome(specialSurfaceColor)
-                                .pointerInput(Unit) {
-                                    detectHorizontalDragGestures(
-                                        onDragStart = { backspaceDrag = 0f },
-                                        onHorizontalDrag = { _, dragAmount -> backspaceDrag += dragAmount },
-                                        onDragEnd = {
-                                            if (backspaceDrag < -36f) {
-                                                onFeedback()
-                                                controller.onBackspaceWord()
+                                .pointerInput(controller) {
+                                    awaitEachGesture {
+                                        val down = awaitFirstDown(requireUnconsumed = false)
+                                        down.consume()
+                                        onFeedback()
+                                        controller.onBackspaceTap(fastRepeat = false)
+                                        var swipedWord = false
+                                        var dragAccumX = 0f
+                                        var heldAndRepeating = false
+                                        val repeatJob = backspaceScope.launch {
+                                            delay(260L)
+                                            if (swipedWord) return@launch
+                                            heldAndRepeating = true
+                                            var count = 0
+                                            while (true) {
+                                                controller.onBackspaceTap(fastRepeat = true)
+                                                count++
+                                                val intervalMs = when {
+                                                    count < 12 -> 42L
+                                                    count < 30 -> 30L
+                                                    else -> 22L
+                                                }
+                                                delay(intervalMs)
                                             }
-                                            backspaceDrag = 0f
                                         }
-                                    )
-                                }
-                                .clickable {
-                                    onFeedback()
-                                    controller.onBackspaceTap()
+                                        try {
+                                            while (true) {
+                                                val event = awaitPointerEvent()
+                                                val change = event.changes.firstOrNull { it.id == down.id }
+                                                if (change == null || !change.pressed) {
+                                                    break
+                                                }
+                                                val dx = change.position.x - change.previousPosition.x
+                                                dragAccumX += dx
+                                                if (!heldAndRepeating && !swipedWord && dragAccumX < -42f) {
+                                                    swipedWord = true
+                                                    repeatJob.cancel()
+                                                    onFeedback()
+                                                    controller.onBackspaceWord()
+                                                    change.consume()
+                                                } else if (heldAndRepeating) {
+                                                    change.consume()
+                                                }
+                                            }
+                                        } finally {
+                                            repeatJob.cancel()
+                                            if (heldAndRepeating) {
+                                                controller.onBackspaceHoldEnded()
+                                            }
+                                        }
+                                    }
                                 }
                                 .testTag("key_backspace"),
                             contentAlignment = Alignment.Center
                         ) {
                             Icon(
                                 Icons.AutoMirrored.Filled.Backspace,
-                                contentDescription = "Backspace",
+                                contentDescription = "Backspace (Hold to delete continuously, swipe left to delete word)",
                                 tint = palette.textPrimary,
                                 modifier = Modifier.size(20.dp)
                             )

@@ -34,6 +34,8 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Subtitles
@@ -115,10 +117,13 @@ fun BoxScope.UniversalVoiceFloatingHost(
         }
     }
 
-    // 1. Live Subtitle Overlay (when enabled and active)
+    // 1. Live Subtitle Overlay (when enabled and active or showing latest translated turn)
     AnimatedVisibility(
         visible = prefs.uvSubtitleEnabled &&
-            uvState.status == UniversalVoiceStatus.TRANSLATING &&
+            (uvState.status == UniversalVoiceStatus.TRANSLATING ||
+                uvState.status == UniversalVoiceStatus.PAUSED ||
+                uvState.isSessionActive ||
+                uvState.isMicActive) &&
             (uvState.lastOriginalText.isNotBlank() || uvState.lastTranslatedText.isNotBlank()),
         modifier = Modifier
             .align(Alignment.TopCenter)
@@ -414,24 +419,65 @@ fun UniversalVoiceHomeDialog(
                 )
 
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                    Button(
-                        onClick = {
-                            val granted = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
-                            if (granted) {
-                                viewModel.universalVoiceEngine.beginExplicitListening(
-                                    hostPackageName = kbState.hostPackageName,
-                                    isPasswordProtected = kbState.isPasswordProtected,
-                                    hasMicPermission = true
-                                )
-                            } else {
-                                micLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                    when {
+                        uvState.isMicActive || uvState.isAutoLoopActive || uvState.status == UniversalVoiceStatus.TRANSLATING -> {
+                            Button(
+                                onClick = { viewModel.universalVoiceEngine.stopSession(generateSummaryIfMeeting = false) },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("uv_dialog_stop_btn")
+                            ) {
+                                Icon(Icons.Default.Stop, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Stop")
                             }
-                        },
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        Icon(Icons.Default.Mic, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("Listen")
+                        }
+                        uvState.isPaused -> {
+                            Button(
+                                onClick = {
+                                    val granted = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+                                    if (granted) {
+                                        viewModel.universalVoiceEngine.resumeSession(
+                                            hostPackageName = kbState.hostPackageName,
+                                            isPasswordProtected = kbState.isPasswordProtected,
+                                            hasMicPermission = true
+                                        )
+                                    } else {
+                                        micLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                    }
+                                },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("uv_dialog_resume_btn")
+                            ) {
+                                Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Resume")
+                            }
+                        }
+                        else -> {
+                            Button(
+                                onClick = {
+                                    val granted = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+                                    if (granted) {
+                                        viewModel.universalVoiceEngine.beginExplicitListening(
+                                            hostPackageName = kbState.hostPackageName,
+                                            isPasswordProtected = kbState.isPasswordProtected,
+                                            hasMicPermission = true
+                                        )
+                                    } else {
+                                        micLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                    }
+                                },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("uv_dialog_start_btn")
+                            ) {
+                                Icon(Icons.Default.Mic, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text(if (uvState.mode == UniversalVoiceMode.AUTO) "Start Auto" else "Start")
+                            }
+                        }
                     }
                     OutlinedButton(
                         onClick = {
@@ -442,7 +488,9 @@ fun UniversalVoiceHomeDialog(
                             )
                             inputDraft = ""
                         },
-                        modifier = Modifier.weight(1f)
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("uv_dialog_translate_btn")
                     ) {
                         Icon(Icons.Default.Translate, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(4.dp))
@@ -450,8 +498,57 @@ fun UniversalVoiceHomeDialog(
                     }
                 }
 
-                if (uvState.isTranslatingChunk) {
+                if (uvState.isSessionActive || uvState.isMicActive || uvState.isPaused || uvState.segments.isNotEmpty() || uvState.lastTranslatedText.isNotBlank()) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        if (uvState.isMicActive || uvState.isAutoLoopActive) {
+                            OutlinedButton(
+                                onClick = { viewModel.universalVoiceEngine.pauseSession() },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("uv_dialog_pause_btn")
+                            ) {
+                                Icon(Icons.Default.Pause, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Pause")
+                            }
+                        }
+                        OutlinedButton(
+                            onClick = { viewModel.universalVoiceEngine.clearTranscript() },
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("uv_dialog_clear_btn")
+                        ) {
+                            Text("Clear")
+                        }
+                        OutlinedButton(
+                            onClick = { viewModel.universalVoiceEngine.endSession(generateSummaryIfMeeting = true) },
+                            modifier = Modifier
+                                .weight(1.1f)
+                                .testTag("uv_dialog_end_btn")
+                        ) {
+                            Text("End Session")
+                        }
+                    }
+                }
+
+                if (uvState.isTranslatingChunk || uvState.isGeneratingSummary) {
                     LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                }
+                uvState.errorMessage?.let { err ->
+                    Surface(
+                        color = MaterialTheme.colorScheme.errorContainer,
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("uv_dialog_error_banner")
+                    ) {
+                        Text(
+                            text = err,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.padding(10.dp)
+                        )
+                    }
                 }
                 if (uvState.lastTranslatedText.isNotBlank()) {
                     Surface(

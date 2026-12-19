@@ -159,6 +159,29 @@ class GeminiAiService(private val context: Context) {
 
     internal fun isTransientErrorForTest(e: Exception): Boolean = isTransientAiFailure(e)
 
+    fun formatUserFacingAiError(e: Throwable): String {
+        val raw = e.message.orEmpty()
+        val lower = raw.lowercase()
+        return when {
+            e is TimeoutCancellationException || e is RequestTimeoutException || "timeout" in lower || "deadline exceeded" in lower ->
+                "AI request timed out. Please try again."
+            e is QuotaExceededException || Regex("\\b429\\b").containsMatchIn(lower) || "quota" in lower || "rate limit" in lower ->
+                "Gemini rate limit reached (429). Please retry shortly or use offline tools."
+            "app check" in lower || "appcheck" in lower || "attestation" in lower || Regex("\\b403\\b").containsMatchIn(lower) ->
+                "AI blocked by Firebase App Check (403). Sideloaded debug builds must register their App Check debug token in Firebase Console or use an authorized release build."
+            Regex("\\b401\\b").containsMatchIn(lower) || "unauthenticated" in lower || "api key" in lower ->
+                "AI authentication failed (401). Verify Firebase AI Logic configuration."
+            Regex("\\b404\\b").containsMatchIn(lower) || "not found" in lower || "model" in lower && "unavailable" in lower ->
+                "Selected Gemini model is currently unavailable (404). Please try again later."
+            "unknownhost" in lower || "unable to resolve host" in lower || "network" in lower || "failed to connect" in lower ->
+                "Network connection failed while reaching Gemini AI. Check your internet connection."
+            raw.isNotBlank() -> raw
+            else -> "AI generation failed. Please try again."
+        }
+    }
+
+    internal fun formatAiErrorForTest(e: Throwable): String = formatUserFacingAiError(e)
+
     internal suspend fun <T> executeFailoverForTest(
         primary: suspend () -> T,
         fallback: suspend () -> T
@@ -280,7 +303,7 @@ class GeminiAiService(private val context: Context) {
             emit(AiStreamEvent.Error("Gemini rate limit reached (429). Please retry shortly or use offline tools."))
         } catch (e: Exception) {
             Log.e(TAG, "$actionName failed", e)
-            emit(AiStreamEvent.Error(e.localizedMessage ?: "AI generation failed."))
+            emit(AiStreamEvent.Error(formatUserFacingAiError(e)))
         }
     }
 
@@ -339,7 +362,7 @@ class GeminiAiService(private val context: Context) {
             throw e
         } catch (e: Exception) {
             Log.e(TAG, "Structured intent/verification failed", e)
-            Result.failure(e)
+            Result.failure(IllegalStateException(formatUserFacingAiError(e), e))
         }
     }
 
@@ -384,7 +407,7 @@ class GeminiAiService(private val context: Context) {
             throw e
         } catch (e: Exception) {
             Log.e(TAG, "Multimodal analysis failed", e)
-            Result.failure(e)
+            Result.failure(IllegalStateException(formatUserFacingAiError(e), e))
         }
     }
 
@@ -422,7 +445,7 @@ class GeminiAiService(private val context: Context) {
             throw e
         } catch (e: Exception) {
             Log.e(TAG, "Image generation failed", e)
-            Result.failure(e)
+            Result.failure(IllegalStateException(formatUserFacingAiError(e), e))
         }
     }
 }

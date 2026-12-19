@@ -15,6 +15,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -44,9 +45,19 @@ class UniversalVoiceEngine(
     private var currentPrefs = KeyboardPreferences()
     private var activeTranslationJob: Job? = null
     private var activeSummaryJob: Job? = null
+    private var autoContinueJob: Job? = null
     private var segmentCounter = 0L
     private var speakerRotationIndex = 1
     private val recentContextTurns = ArrayDeque<String>()
+
+    @Volatile
+    private var isSessionForeground = true
+    private var lastHostPackageName: String = ""
+    private var lastInsertIntoField: Boolean = false
+    private var lastHostEpoch: Long = -1L
+    private var lastHasMicPermission: Boolean = true
+    private var lastPasswordProtected: Boolean = false
+    private var lastOnInsertReady: ((String, Long) -> Unit)? = null
 
     fun syncPreferences(prefs: KeyboardPreferences) {
         currentPrefs = prefs
@@ -66,7 +77,15 @@ class UniversalVoiceEngine(
     }
 
     fun setMode(mode: UniversalVoiceMode) {
-        _state.value = _state.value.copy(mode = mode)
+        if (mode == UniversalVoiceMode.MANUAL) {
+            autoContinueJob?.cancel()
+            autoContinueJob = null
+        }
+        _state.value = _state.value.copy(
+            mode = mode,
+            isAutoLoopActive = if (mode == UniversalVoiceMode.MANUAL) false else _state.value.isAutoLoopActive,
+            consecutiveEmptyRetries = 0
+        )
     }
 
     fun selectScenario(
@@ -84,7 +103,6 @@ class UniversalVoiceEngine(
             isCloudAiPermitted = currentPrefs.isCloudAiPermitted()
         )
         _state.value = _state.value.copy(
-            mode = UniversalVoiceMode.MANUAL,
             scenario = scenario,
             capability = capability,
             statusMessage = capability.headline,
@@ -153,8 +171,18 @@ class UniversalVoiceEngine(
         isPasswordProtected: Boolean = false,
         hasMicPermission: Boolean = true,
         insertIntoField: Boolean = false,
-        hostEpoch: Long = -1L
+        hostEpoch: Long = -1L,
+        isAutoContinuation: Boolean = false
     ): Boolean {
+        autoContinueJob?.cancel()
+        autoContinueJob = null
+        isSessionForeground = true
+        lastHostPackageName = hostPackageName
+        lastPasswordProtected = isPasswordProtected
+        lastHasMicPermission = hasMicPermission
+        lastInsertIntoField = insertIntoField
+        lastHostEpoch = hostEpoch
+
         val cap = PlatformCapabilityManager.evaluateCapability(
             scenario = _state.value.scenario,
             hostPackageName = hostPackageName,
@@ -168,6 +196,7 @@ class UniversalVoiceEngine(
             _state.value = _state.value.copy(
                 capability = cap,
                 isMicActive = false,
+                isAutoLoopActive = false,
                 errorMessage = "Blocked: Universal Voice is disabled in password fields."
             )
             return false
@@ -177,6 +206,7 @@ class UniversalVoiceEngine(
             _state.value = _state.value.copy(
                 capability = cap,
                 isMicActive = false,
+                isAutoLoopActive = false,
                 errorMessage = "Microphone permission required to start live voice translation."
             )
             return false
@@ -186,6 +216,7 @@ class UniversalVoiceEngine(
             _state.value = _state.value.copy(
                 capability = cap,
                 isMicActive = false,
+                isAutoLoopActive = false,
                 errorMessage = "Direct Call Translation Unavailable during an active call."
             )
             return false
@@ -195,6 +226,7 @@ class UniversalVoiceEngine(
             _state.value = _state.value.copy(
                 capability = cap,
                 isMicActive = false,
+                isAutoLoopActive = false,
                 errorMessage = "Blocked: Universal Voice is disabled in banking/payment apps."
             )
             return false
@@ -210,20 +242,10 @@ class UniversalVoiceEngine(
         }
 
         val startedAt = if (current.sessionStartedAtMs == 0L) System.currentTimeMillis() else current.sessionStartedAtMs
-        _state.value = current.copy(
-            status = UniversalVoiceStatus.TRANSLATING,
-            capability = cap,
-            isMicActive = true,
-            insertIntoFieldOnNextResult = insertIntoField,
-            activeTargetHostEpoch = hostEpoch,
-            sessionStartedAtMs = startedAt,
-            statusMessage = "Listening (${recognitionTag})...",
-            errorMessage = null
-        )
         PrivacyAuditLog.record(
             action = "Universal Voice Session",
             route = if (currentPrefs.isCloudAiPermitted()) AuditRoute.CLOUD_GEMINI_APPROVED else AuditRoute.ON_DEVICE_ONLY,
-            detail = "Explicit mic session (${current.scenario.name})"
+            detail = "Explicit mic session (${current.scenario.name}, mode=${current.mode.name}, cont=$isAutoContinuation)"
         )
         speechTts.startListening(recognitionTag)
         if (!speechTts.isListening()) {
@@ -231,17 +253,172 @@ class UniversalVoiceEngine(
                 ?: "Unable to start microphone listening."
             _state.value = _state.value.copy(
                 status = UniversalVoiceStatus.READY,
+                capability = cap,
                 isMicActive = false,
+                isAutoLoopActive = false,
+                isPaused = false,
                 insertIntoFieldOnNextResult = false,
                 errorMessage = err,
                 statusMessage = err
             )
             return false
         }
+
+        val enableAutoLoop = current.mode == UniversalVoiceMode.AUTO
+        _state.value = current.copy(
+            status = UniversalVoiceStatus.TRANSLATING,
+            capability = cap,
+            isMicActive = true,
+            isPaused = false,
+            isSessionActive = true,
+            isAutoLoopActive = enableAutoLoop,
+            consecutiveEmptyRetries = if (isAutoContinuation) current.consecutiveEmptyRetries else 0,
+            insertIntoFieldOnNextResult = insertIntoField,
+            activeTargetHostEpoch = hostEpoch,
+            sessionStartedAtMs = startedAt,
+            statusMessage = "Listening (${recognitionTag})...",
+            errorMessage = null
+        )
         return true
     }
 
+    fun pauseSession() {
+        autoContinueJob?.cancel()
+        autoContinueJob = null
+        activeTranslationJob?.cancel()
+        activeTranslationJob = null
+        speechTts.stopListening()
+        speechTts.stopSpeaking()
+        _state.value = _state.value.copy(
+            status = UniversalVoiceStatus.PAUSED,
+            isMicActive = false,
+            isPaused = true,
+            isAutoLoopActive = false,
+            isTranslatingChunk = false,
+            insertIntoFieldOnNextResult = false,
+            statusMessage = "Paused — tap Resume to continue."
+        )
+    }
+
+    fun resumeSession(
+        hostPackageName: String = lastHostPackageName,
+        isPasswordProtected: Boolean = lastPasswordProtected,
+        hasMicPermission: Boolean = lastHasMicPermission,
+        hostEpoch: Long = lastHostEpoch
+    ): Boolean {
+        return beginExplicitListening(
+            hostPackageName = hostPackageName,
+            isPasswordProtected = isPasswordProtected,
+            hasMicPermission = hasMicPermission,
+            insertIntoField = lastInsertIntoField,
+            hostEpoch = hostEpoch,
+            isAutoContinuation = false
+        )
+    }
+
+    fun clearTranscript() {
+        recentContextTurns.clear()
+        _state.value = _state.value.copy(
+            lastOriginalText = "",
+            lastTranslatedText = "",
+            segments = emptyList(),
+            latestSessionSummary = null,
+            errorMessage = null,
+            statusMessage = "Transcript cleared."
+        )
+    }
+
+    fun endSession(generateSummaryIfMeeting: Boolean = true) {
+        stopSession(generateSummaryIfMeeting = generateSummaryIfMeeting, errorReason = null)
+        _state.value = _state.value.copy(
+            isSessionActive = false,
+            isPaused = false,
+            isAutoLoopActive = false,
+            consecutiveEmptyRetries = 0,
+            status = UniversalVoiceStatus.READY,
+            statusMessage = "Session ended."
+        )
+    }
+
+    fun onRecognitionTransientError(errorCode: Int?, message: String) {
+        val current = _state.value
+        val isTransientEmpty = errorCode == android.speech.SpeechRecognizer.ERROR_NO_MATCH ||
+            errorCode == android.speech.SpeechRecognizer.ERROR_SPEECH_TIMEOUT
+        val canRetry = current.mode == UniversalVoiceMode.AUTO &&
+            current.isAutoLoopActive &&
+            !current.isPaused &&
+            isSessionForeground &&
+            !speechTts.isStoppedByUser() &&
+            isTransientEmpty &&
+            current.consecutiveEmptyRetries < current.maxAutoRetries
+
+        if (canRetry) {
+            val nextRetry = current.consecutiveEmptyRetries + 1
+            _state.value = current.copy(
+                isMicActive = false,
+                consecutiveEmptyRetries = nextRetry,
+                status = UniversalVoiceStatus.READY,
+                statusMessage = "Listening again ($nextRetry/${current.maxAutoRetries})...",
+                errorMessage = null
+            )
+            scheduleAutoContinuation(delayMs = 500L)
+        } else {
+            stopSession(
+                generateSummaryIfMeeting = false,
+                errorReason = message
+            )
+        }
+    }
+
+    private fun scheduleAutoContinuation(delayMs: Long) {
+        autoContinueJob?.cancel()
+        val current = _state.value
+        if (current.mode != UniversalVoiceMode.AUTO ||
+            !current.isAutoLoopActive ||
+            current.isPaused ||
+            !isSessionForeground ||
+            lastPasswordProtected ||
+            speechTts.isStoppedByUser()
+        ) {
+            return
+        }
+        autoContinueJob = scope.launch(Dispatchers.Main) {
+            val startTtsCount = speechTts.ttsCompletionCounter.value
+            if (speechTts.isTtsSpeaking.value) {
+                var waitedMs = 0L
+                while (speechTts.isTtsSpeaking.value &&
+                    speechTts.ttsCompletionCounter.value == startTtsCount &&
+                    waitedMs < 15_000L
+                ) {
+                    delay(120L)
+                    waitedMs += 120L
+                }
+            }
+            delay(delayMs)
+            val snap = _state.value
+            if (snap.mode == UniversalVoiceMode.AUTO &&
+                snap.isAutoLoopActive &&
+                !snap.isPaused &&
+                isSessionForeground &&
+                !lastPasswordProtected &&
+                !speechTts.isStoppedByUser() &&
+                !speechTts.isListening()
+            ) {
+                beginExplicitListening(
+                    hostPackageName = lastHostPackageName,
+                    isPasswordProtected = lastPasswordProtected,
+                    hasMicPermission = lastHasMicPermission,
+                    insertIntoField = lastInsertIntoField,
+                    hostEpoch = lastHostEpoch,
+                    isAutoContinuation = true
+                )
+            }
+        }
+    }
+
     fun stopSession(generateSummaryIfMeeting: Boolean = true, errorReason: String? = null) {
+        autoContinueJob?.cancel()
+        autoContinueJob = null
         activeTranslationJob?.cancel()
         activeTranslationJob = null
         speechTts.stopListening()
@@ -266,11 +443,15 @@ class UniversalVoiceEngine(
         _state.value = _state.value.copy(
             status = UniversalVoiceStatus.READY,
             isMicActive = false,
+            isPaused = false,
+            isAutoLoopActive = false,
+            isSessionActive = false,
+            consecutiveEmptyRetries = 0,
             isTranslatingChunk = false,
             insertIntoFieldOnNextResult = false,
             sessionStartedAtMs = 0L,
             segments = if (shouldClearSegments) emptyList() else _state.value.segments,
-            errorMessage = errorReason ?: _state.value.errorMessage,
+            errorMessage = errorReason,
             statusMessage = if (errorReason != null) errorReason else "Translation session stopped."
         )
         if (shouldClearSegments) {
@@ -339,6 +520,7 @@ class UniversalVoiceEngine(
         )
 
         val capturedEpoch = if (hostEpoch != -1L) hostEpoch else current.activeTargetHostEpoch
+        lastOnInsertReady = onInsertReady
         val capturedDirection = current.activeDirection
         val capturedSpeaker = if (current.scenario == UniversalVoiceScenario.MEETING) {
             if (capturedDirection == ConversationDirection.USER_TO_OTHER) "You" else current.activeSpeakerLabel
@@ -506,11 +688,13 @@ class UniversalVoiceEngine(
         )
         val nextSegments = (_state.value.segments + segment).takeLast(60)
         _state.value = _state.value.copy(
-            status = UniversalVoiceStatus.TRANSLATING,
+            status = UniversalVoiceStatus.READY,
             detectedSourceLangCode = sourceLang.code,
             lastOriginalText = maskedOrig,
             lastTranslatedText = maskedTrans,
             isTranslatingChunk = false,
+            isMicActive = false,
+            consecutiveEmptyRetries = 0,
             insertIntoFieldOnNextResult = false,
             segments = nextSegments,
             statusMessage = "${sourceLang.flag} ${sourceLang.displayName} → ${targetLang.flag} ${targetLang.displayName}",
@@ -534,6 +718,15 @@ class UniversalVoiceEngine(
 
         if (insertIntoField && translated.isNotBlank() && onInsertReady != null) {
             onInsertReady(translated, capturedEpoch)
+        }
+
+        if (_state.value.mode == UniversalVoiceMode.AUTO &&
+            _state.value.isAutoLoopActive &&
+            !_state.value.isPaused &&
+            isSessionForeground &&
+            !speechTts.isStoppedByUser()
+        ) {
+            scheduleAutoContinuation(delayMs = 450L)
         }
     }
 
@@ -721,20 +914,31 @@ class UniversalVoiceEngine(
     }
 
     fun onInputSessionFinished() {
+        isSessionForeground = false
+        autoContinueJob?.cancel()
+        autoContinueJob = null
         activeTranslationJob?.cancel()
         activeTranslationJob = null
-        if (_state.value.isMicActive) {
+        if (_state.value.isMicActive || speechTts.isListening()) {
             speechTts.stopListening()
         }
+        val preserveMeeting = _state.value.scenario == UniversalVoiceScenario.MEETING && _state.value.segments.isNotEmpty()
         _state.value = _state.value.copy(
+            status = if (preserveMeeting) UniversalVoiceStatus.PAUSED else UniversalVoiceStatus.READY,
             isMicActive = false,
+            isAutoLoopActive = false,
+            isPaused = preserveMeeting,
             isTranslatingChunk = false,
             insertIntoFieldOnNextResult = false,
-            activeTargetHostEpoch = -1L
+            activeTargetHostEpoch = -1L,
+            statusMessage = if (preserveMeeting) "Meeting paused while keyboard closed." else _state.value.statusMessage
         )
     }
 
     fun release() {
+        isSessionForeground = false
+        autoContinueJob?.cancel()
+        autoContinueJob = null
         activeTranslationJob?.cancel()
         activeSummaryJob?.cancel()
         activeTranslationJob = null
@@ -743,6 +947,9 @@ class UniversalVoiceEngine(
         _state.value = _state.value.copy(
             status = UniversalVoiceStatus.OFF,
             isMicActive = false,
+            isAutoLoopActive = false,
+            isPaused = false,
+            isSessionActive = false,
             isTranslatingChunk = false,
             insertIntoFieldOnNextResult = false
         )

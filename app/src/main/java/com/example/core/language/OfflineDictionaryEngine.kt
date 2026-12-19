@@ -119,6 +119,43 @@ class OfflineDictionaryEngine {
     private val personalWords = mutableMapOf<String, Int>()
     private val shortcuts = mutableMapOf<String, String>()
 
+    // Pre-computed static pools per layout to avoid per-keystroke allocations & enforce strict language separation
+    private val banglaPhoneticPool: Map<String, Int> = LinkedHashMap<String, Int>(banglaCore.size + banglishCore.size).apply {
+        putAll(banglaCore)
+        putAll(banglishCore)
+    }
+    private val banglishHybridPool: Map<String, Int> = LinkedHashMap<String, Int>(banglishCore.size + englishCore.size).apply {
+        putAll(banglishCore)
+        putAll(englishCore)
+    }
+    private val basePools: Map<KeyboardLayoutKind, Map<String, Int>> = mapOf(
+        KeyboardLayoutKind.ENGLISH_QWERTY to englishCore,
+        KeyboardLayoutKind.BANGLA_FIXED to banglaCore,
+        KeyboardLayoutKind.BANGLA_PROVAT to banglaCore,
+        KeyboardLayoutKind.BANGLA_NATIONAL to banglaCore,
+        KeyboardLayoutKind.BANGLA_CUSTOM to banglaCore,
+        KeyboardLayoutKind.BANGLA_PHONETIC to banglaPhoneticPool,
+        KeyboardLayoutKind.BANGLISH_HYBRID to banglishHybridPool,
+        KeyboardLayoutKind.HINDI_DEVANAGARI to hindiCore,
+        KeyboardLayoutKind.ARABIC_STANDARD to arabicCore
+    )
+
+    private fun isPersonalWordCompatible(word: String, layout: KeyboardLayoutKind): Boolean {
+        if (word.isEmpty()) return false
+        val first = word[0].code
+        return when (layout) {
+            KeyboardLayoutKind.ENGLISH_QWERTY -> first in 0x0020..0x024F
+            KeyboardLayoutKind.BANGLA_FIXED,
+            KeyboardLayoutKind.BANGLA_PROVAT,
+            KeyboardLayoutKind.BANGLA_NATIONAL,
+            KeyboardLayoutKind.BANGLA_CUSTOM -> first in 0x0980..0x09FF
+            KeyboardLayoutKind.HINDI_DEVANAGARI -> first in 0x0900..0x097F
+            KeyboardLayoutKind.ARABIC_STANDARD -> first in 0x0600..0x06FF
+            KeyboardLayoutKind.BANGLA_PHONETIC,
+            KeyboardLayoutKind.BANGLISH_HYBRID -> true
+        }
+    }
+
     @Synchronized
     fun setPersonalWords(words: List<Pair<String, Int>>, shortcutPairs: List<Pair<String, String>>) {
         personalWords.clear()
@@ -211,56 +248,64 @@ class OfflineDictionaryEngine {
 
         val results = linkedSetOf<String>()
 
-        banglishCorrectionMap[q.lowercase()]?.let { corrected ->
-            results.add(corrected)
+        if (layout != KeyboardLayoutKind.ENGLISH_QWERTY &&
+            layout != KeyboardLayoutKind.HINDI_DEVANAGARI &&
+            layout != KeyboardLayoutKind.ARABIC_STANDARD
+        ) {
+            banglishCorrectionMap[q.lowercase()]?.let { corrected ->
+                results.add(corrected)
+            }
         }
 
-        // In Bangla Phonetic or Banglish Hybrid, always include smart Banglish -> Bangla conversion
-        if (layout == KeyboardLayoutKind.BANGLA_PHONETIC || layout == KeyboardLayoutKind.BANGLISH_HYBRID) {
+        // In Bangla Phonetic or Banglish Hybrid, include smart Banglish -> Bangla conversion
+        // while keeping normal English words untouched in Banglish Hybrid mode.
+        if (layout == KeyboardLayoutKind.BANGLA_PHONETIC ||
+            (layout == KeyboardLayoutKind.BANGLISH_HYBRID && !BanglishTransliterator.isLikelyEnglishWord(q))
+        ) {
             val transliterated = BanglishTransliterator.transliterateWord(q)
             if (transliterated.isNotBlank() && transliterated != q) {
                 results.add(transliterated)
             }
         }
 
-        val pool: Map<String, Int> = buildMap {
-            putAll(personalWords)
-            when (layout) {
-                KeyboardLayoutKind.ENGLISH_QWERTY -> putAll(englishCore)
-                KeyboardLayoutKind.BANGLA_FIXED,
-                KeyboardLayoutKind.BANGLA_PROVAT,
-                KeyboardLayoutKind.BANGLA_NATIONAL,
-                KeyboardLayoutKind.BANGLA_CUSTOM -> putAll(banglaCore)
-                KeyboardLayoutKind.BANGLA_PHONETIC -> {
-                    putAll(banglaCore)
-                    putAll(banglishCore)
-                }
-                KeyboardLayoutKind.BANGLISH_HYBRID -> {
-                    putAll(banglishCore)
-                    putAll(englishCore)
-                    putAll(banglaCore)
-                }
-                KeyboardLayoutKind.HINDI_DEVANAGARI -> putAll(hindiCore)
-                KeyboardLayoutKind.ARABIC_STANDARD -> putAll(arabicCore)
+        val basePool = basePools[layout] ?: englishCore
+        val prefixHits = ArrayList<Pair<String, Int>>(limit + 4)
+
+        for ((word, freq) in personalWords) {
+            if (word.startsWith(q, ignoreCase = true) && isPersonalWordCompatible(word, layout)) {
+                prefixHits.add(word to freq)
             }
         }
+        for ((word, freq) in basePool) {
+            if (word.startsWith(q, ignoreCase = true)) {
+                prefixHits.add(word to freq)
+            }
+        }
+        prefixHits.sortByDescending { it.second }
+        for ((word, _) in prefixHits) {
+            results.add(word)
+            if (results.size >= limit) return results.take(limit)
+        }
 
-        pool.entries
-            .filter { it.key.startsWith(q, ignoreCase = true) }
-            .sortedByDescending { it.value }
-            .take(limit)
-            .forEach { results.add(it.key) }
-
-        if (results.size < limit && q.length >= 2) {
+        if (results.size < limit && q.length >= 3) {
             val qLower = q.lowercase()
-            pool.entries
-                .mapNotNull { (word, freq) ->
-                    val dist = levenshtein(qLower, word.lowercase())
-                    if (dist in 1..2) Triple(word, dist, freq) else null
-                }
-                .sortedWith(compareBy<Triple<String, Int, Int>> { it.second }.thenByDescending { it.third })
-                .take(limit - results.size)
-                .forEach { results.add(it.first) }
+            val fuzzyHits = ArrayList<Triple<String, Int, Int>>(8)
+            for ((word, freq) in basePool) {
+                if (kotlin.math.abs(word.length - qLower.length) > 2) continue
+                val dist = levenshtein(qLower, word.lowercase())
+                if (dist in 1..2) fuzzyHits.add(Triple(word, dist, freq))
+            }
+            for ((word, freq) in personalWords) {
+                if (!isPersonalWordCompatible(word, layout)) continue
+                if (kotlin.math.abs(word.length - qLower.length) > 2) continue
+                val dist = levenshtein(qLower, word.lowercase())
+                if (dist in 1..2) fuzzyHits.add(Triple(word, dist, freq))
+            }
+            fuzzyHits.sortWith(compareBy<Triple<String, Int, Int>> { it.second }.thenByDescending { it.third })
+            for ((word, _, _) in fuzzyHits) {
+                results.add(word)
+                if (results.size >= limit) break
+            }
         }
 
         return results.take(limit)
@@ -284,22 +329,21 @@ class OfflineDictionaryEngine {
             return word
         }
         banglishCorrectionMap[clean.lowercase()]?.let { mapped ->
-            if (layout != KeyboardLayoutKind.ENGLISH_QWERTY) return mapped
+            if (layout != KeyboardLayoutKind.ENGLISH_QWERTY &&
+                layout != KeyboardLayoutKind.HINDI_DEVANAGARI &&
+                layout != KeyboardLayoutKind.ARABIC_STANDARD &&
+                !(layout == KeyboardLayoutKind.BANGLISH_HYBRID && BanglishTransliterator.isLikelyEnglishWord(clean))
+            ) {
+                return mapped
+            }
         }
         if (layout == KeyboardLayoutKind.BANGLA_PHONETIC) {
             return BanglishTransliterator.transliterateWord(clean)
         }
-        val pool = when (layout) {
-            KeyboardLayoutKind.ENGLISH_QWERTY -> englishCore
-            KeyboardLayoutKind.BANGLA_FIXED,
-            KeyboardLayoutKind.BANGLA_PROVAT,
-            KeyboardLayoutKind.BANGLA_NATIONAL,
-            KeyboardLayoutKind.BANGLA_CUSTOM -> banglaCore
-            KeyboardLayoutKind.BANGLISH_HYBRID -> banglishCore + englishCore
-            KeyboardLayoutKind.BANGLA_PHONETIC -> banglaCore
-            KeyboardLayoutKind.HINDI_DEVANAGARI -> hindiCore
-            KeyboardLayoutKind.ARABIC_STANDARD -> arabicCore
+        if (layout == KeyboardLayoutKind.BANGLISH_HYBRID && BanglishTransliterator.isLikelyEnglishWord(clean)) {
+            return word
         }
+        val pool = basePools[layout] ?: englishCore
         if (pool.keys.any { it.equals(clean, ignoreCase = true) } ||
             personalWords.keys.any { it.equals(clean, ignoreCase = true) }
         ) {

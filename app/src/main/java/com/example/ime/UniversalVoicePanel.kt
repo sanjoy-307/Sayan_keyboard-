@@ -25,6 +25,8 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material.icons.filled.Translate
@@ -139,7 +141,12 @@ fun UniversalVoiceImePanel(
                         .testTag("uv_status_badge")
                 ) {
                     Text(
-                        text = "${uvState.status.badgeDot} ${uvState.status.label}",
+                        text = buildString {
+                            append(uvState.status.badgeDot)
+                            append(' ')
+                            append(uvState.status.label)
+                            if (uvState.isAutoLoopActive) append(" • AUTO")
+                        },
                         color = palette.textPrimary,
                         fontSize = 10.sp,
                         fontWeight = FontWeight.SemiBold
@@ -402,11 +409,11 @@ fun UniversalVoiceImePanel(
             horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            if (uvState.isMicActive || uvState.status == UniversalVoiceStatus.TRANSLATING) {
+            if (uvState.isMicActive || uvState.isAutoLoopActive || uvState.status == UniversalVoiceStatus.TRANSLATING) {
                 Button(
                     onClick = {
                         onFeedback()
-                        engine.stopSession()
+                        engine.stopSession(generateSummaryIfMeeting = false)
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = palette.accent),
                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
@@ -417,6 +424,27 @@ fun UniversalVoiceImePanel(
                     Icon(Icons.Default.Stop, contentDescription = "Stop", tint = palette.onAccent, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(4.dp))
                     Text("Stop", color = palette.onAccent, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                }
+            } else if (uvState.isPaused) {
+                Button(
+                    onClick = {
+                        onFeedback()
+                        engine.resumeSession(
+                            hostPackageName = controller.state.value.hostPackageName,
+                            isPasswordProtected = controller.state.value.isPasswordProtected,
+                            hasMicPermission = hasMicPermission,
+                            hostEpoch = controller.currentHostAttachEpoch()
+                        )
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = palette.accent),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("uv_resume_btn")
+                ) {
+                    Icon(Icons.Default.PlayArrow, contentDescription = "Resume", tint = palette.onAccent, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Resume", color = palette.onAccent, fontSize = 11.sp, fontWeight = FontWeight.Bold)
                 }
             } else {
                 Button(
@@ -430,9 +458,9 @@ fun UniversalVoiceImePanel(
                         .weight(1f)
                         .testTag("uv_listen_btn")
                 ) {
-                    Icon(Icons.Default.Mic, contentDescription = "Listen", tint = palette.onAccent, modifier = Modifier.size(16.dp))
+                    Icon(Icons.Default.Mic, contentDescription = "Start listening", tint = palette.onAccent, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(4.dp))
-                    Text("Listen", color = palette.onAccent, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                    Text(if (uvState.mode == UniversalVoiceMode.AUTO) "Start Auto" else "Start", color = palette.onAccent, fontSize = 11.sp, fontWeight = FontWeight.Bold)
                 }
             }
             OutlinedButton(
@@ -448,6 +476,59 @@ fun UniversalVoiceImePanel(
                 Icon(Icons.Default.GraphicEq, contentDescription = "Speak Translate Insert", tint = palette.accent, modifier = Modifier.size(14.dp))
                 Spacer(Modifier.width(4.dp))
                 Text("Speak → Insert", color = palette.textPrimary, fontSize = 10.sp, maxLines = 1)
+            }
+        }
+
+        // Secondary Session Controls: Pause, Clear, End Session
+        if (uvState.isSessionActive || uvState.isMicActive || uvState.isPaused || uvState.segments.isNotEmpty() || uvState.lastTranslatedText.isNotBlank()) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                if (uvState.isMicActive || uvState.isAutoLoopActive) {
+                    OutlinedButton(
+                        onClick = {
+                            onFeedback()
+                            engine.pauseSession()
+                        },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .minimumInteractiveComponentSize()
+                            .testTag("uv_pause_btn")
+                    ) {
+                        Icon(Icons.Default.Pause, contentDescription = "Pause", tint = palette.textPrimary, modifier = Modifier.size(14.dp))
+                        Spacer(Modifier.width(3.dp))
+                        Text("Pause", color = palette.textPrimary, fontSize = 10.sp)
+                    }
+                }
+                OutlinedButton(
+                    onClick = {
+                        onFeedback()
+                        engine.clearTranscript()
+                    },
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .minimumInteractiveComponentSize()
+                        .testTag("uv_clear_btn")
+                ) {
+                    Text("Clear", color = palette.textPrimary, fontSize = 10.sp)
+                }
+                OutlinedButton(
+                    onClick = {
+                        onFeedback()
+                        engine.endSession(generateSummaryIfMeeting = true)
+                    },
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                    modifier = Modifier
+                        .weight(1.1f)
+                        .minimumInteractiveComponentSize()
+                        .testTag("uv_end_session_btn")
+                ) {
+                    Text("End Session", color = palette.accent, fontSize = 10.sp, maxLines = 1)
+                }
             }
         }
 
@@ -493,7 +574,22 @@ fun UniversalVoiceImePanel(
         }
 
         uvState.errorMessage?.let { err ->
-            Text(err, color = palette.accent, fontSize = 11.sp, fontWeight = FontWeight.Medium)
+            Surface(
+                color = palette.keyBg,
+                shape = RoundedCornerShape(8.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .border(1.dp, palette.accent.copy(alpha = 0.6f), RoundedCornerShape(8.dp))
+                    .testTag("uv_error_banner")
+            ) {
+                Text(
+                    text = err,
+                    color = palette.accent,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Medium,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)
+                )
+            }
         }
 
         // Live Subtitle Preview inside IME

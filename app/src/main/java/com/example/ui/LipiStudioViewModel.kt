@@ -300,10 +300,12 @@ class LipiStudioViewModel(application: Application) : AndroidViewModel(applicati
 
         viewModelScope.launch {
             speechTts.voiceState.collect { st ->
-                if (st is VoiceUiState.Error && universalVoiceEngine.state.value.isMicActive) {
-                    universalVoiceEngine.stopSession(
-                        generateSummaryIfMeeting = false,
-                        errorReason = st.message
+                if (st is VoiceUiState.Error &&
+                    (universalVoiceEngine.state.value.isMicActive || universalVoiceEngine.state.value.isAutoLoopActive)
+                ) {
+                    universalVoiceEngine.onRecognitionTransientError(
+                        errorCode = speechTts.lastErrorCode,
+                        message = st.message
                     )
                 }
                 if (st is VoiceUiState.FinalResult) {
@@ -356,6 +358,17 @@ class LipiStudioViewModel(application: Application) : AndroidViewModel(applicati
                                 }
                             }
                         }
+                        is VoiceCommand.CutText -> {
+                            val text = (_sandboxText.value + _sandboxComposing.value).trim()
+                            if (text.isBlank()) {
+                                keyboardController.showInlineStatus("No text to cut.")
+                            } else {
+                                val cm = appContext.getSystemService(android.content.ClipboardManager::class.java)
+                                cm?.setPrimaryClip(android.content.ClipData.newPlainText("Sayan Keyboard", text))
+                                clearSandbox()
+                                keyboardController.showInlineStatus("Cut text to clipboard.")
+                            }
+                        }
                         is VoiceCommand.PasteText -> {
                             val cm = appContext.getSystemService(android.content.ClipboardManager::class.java)
                             val pasted = cm?.primaryClip?.getItemAt(0)?.coerceToText(appContext)?.toString().orEmpty()
@@ -366,11 +379,37 @@ class LipiStudioViewModel(application: Application) : AndroidViewModel(applicati
                                 keyboardController.showInlineStatus("Pasted from clipboard.")
                             }
                         }
+                        is VoiceCommand.UndoAction -> {
+                            keyboardController.showInlineStatus("Undo is supported inside host app text fields.")
+                        }
+                        is VoiceCommand.RedoAction -> {
+                            keyboardController.showInlineStatus("Redo is supported inside host app text fields.")
+                        }
+                        is VoiceCommand.InsertSpace -> keyboardController.onSpaceTap()
                         is VoiceCommand.NewLine -> keyboardController.onEnterTap()
                         is VoiceCommand.MoveCursor -> keyboardController.onMoveCursor(cmd.delta)
                         is VoiceCommand.OpenKeyboard -> {
                             keyboardController.setSubPanel(KeyboardSubPanel.LETTERS)
                             keyboardController.showInlineStatus("Opened Keyboard.")
+                        }
+                        is VoiceCommand.CloseKeyboard -> {
+                            speechTts.stopListening()
+                            universalVoiceEngine.stopSession(generateSummaryIfMeeting = false)
+                            keyboardController.showInlineStatus("Keyboard voice session closed.")
+                        }
+                        is VoiceCommand.StartVoice -> {
+                            val tag = when (keyboardController.state.value.activeLayout) {
+                                KeyboardLayoutKind.BANGLA_PHONETIC,
+                                KeyboardLayoutKind.BANGLA_FIXED,
+                                KeyboardLayoutKind.BANGLA_PROVAT,
+                                KeyboardLayoutKind.BANGLA_NATIONAL,
+                                KeyboardLayoutKind.BANGLA_CUSTOM -> "bn-BD"
+                                KeyboardLayoutKind.HINDI_DEVANAGARI -> "hi-IN"
+                                KeyboardLayoutKind.ARABIC_STANDARD -> "ar-SA"
+                                KeyboardLayoutKind.BANGLISH_HYBRID,
+                                KeyboardLayoutKind.ENGLISH_QWERTY -> "en-US"
+                            }
+                            speechTts.startListening(tag)
                         }
                         is VoiceCommand.SwitchBangla -> {
                             keyboardController.setLayout(KeyboardLayoutKind.BANGLA_PHONETIC)

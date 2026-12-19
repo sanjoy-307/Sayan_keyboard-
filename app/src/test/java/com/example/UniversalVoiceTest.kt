@@ -217,7 +217,7 @@ class UniversalVoiceTest {
             engine.translateUtterance(rawText = secretPhrase, speakResult = false)
 
             val st = engine.state.value
-            assertEquals(UniversalVoiceStatus.TRANSLATING, st.status)
+            assertEquals(UniversalVoiceStatus.READY, st.status)
             assertTrue(st.lastOriginalText.contains("REDACTED") || !st.lastOriginalText.contains("482910"))
             assertTrue(st.segments.isNotEmpty())
             assertTrue(st.segments.last().originalText.contains("REDACTED") || !st.segments.last().originalText.contains("482910"))

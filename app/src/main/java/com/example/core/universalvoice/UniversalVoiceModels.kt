@@ -10,7 +10,8 @@ enum class UniversalVoiceMode(val label: String) {
 enum class UniversalVoiceStatus(val label: String, val badgeDot: String) {
     OFF("OFF", "⚪"),
     READY("READY", "🟢"),
-    TRANSLATING("TRANSLATING", "🔵")
+    TRANSLATING("TRANSLATING", "🔵"),
+    PAUSED("PAUSED", "⏸️")
 }
 
 enum class UniversalVoiceScenario(
@@ -172,6 +173,11 @@ data class UniversalVoiceUiState(
     val lastTranslatedText: String = "",
     val isTranslatingChunk: Boolean = false,
     val isMicActive: Boolean = false,
+    val isPaused: Boolean = false,
+    val isAutoLoopActive: Boolean = false,
+    val isSessionActive: Boolean = false,
+    val consecutiveEmptyRetries: Int = 0,
+    val maxAutoRetries: Int = 3,
     val insertIntoFieldOnNextResult: Boolean = false,
     val statusMessage: String? = null,
     val errorMessage: String? = null,

@@ -46,10 +46,16 @@ sealed interface VoiceCommand {
     data object SelectAll : VoiceCommand
     data object DeleteWord : VoiceCommand
     data object CopyText : VoiceCommand
+    data object CutText : VoiceCommand
     data object PasteText : VoiceCommand
+    data object UndoAction : VoiceCommand
+    data object RedoAction : VoiceCommand
+    data object InsertSpace : VoiceCommand
     data object NewLine : VoiceCommand
     data class MoveCursor(val delta: Int) : VoiceCommand
     data object OpenKeyboard : VoiceCommand
+    data object CloseKeyboard : VoiceCommand
+    data object StartVoice : VoiceCommand
     data object SwitchBangla : VoiceCommand
     data object SwitchEnglish : VoiceCommand
     data object SwitchHindi : VoiceCommand
@@ -281,6 +287,14 @@ object VoiceCommandParser {
         if (lower in copyExact) {
             return VoiceCommand.CopyText
         }
+        val cutExact = setOf(
+            "cut", "cut this", "cut it", "cut text", "cut that", "cut koro", "cut kore dao",
+            "cut korun", "eta cut koro", "eta cut kore dao",
+            "কাট", "কাট করো", "কাট কর", "কাট করুন", "কাট করে দাও", "এটা কাট করো"
+        )
+        if (lower in cutExact) {
+            return VoiceCommand.CutText
+        }
         val pasteExact = setOf(
             "paste", "pest", "paste it", "paste this", "paste here", "paste koro", "pest koro",
             "paste kore dao", "pest kore dao", "paste korun", "ekhane paste koro",
@@ -288,6 +302,27 @@ object VoiceCommandParser {
         )
         if (lower in pasteExact) {
             return VoiceCommand.PasteText
+        }
+        val undoExact = setOf(
+            "undo", "undo that", "undo this", "undo last", "undo koro", "undo kore dao",
+            "আন্ডু", "আন্ডু করো", "আন্ডু কর", "আগের অবস্থায় যাও", "আগের অবস্থায় ফেরত যাও"
+        )
+        if (lower in undoExact) {
+            return VoiceCommand.UndoAction
+        }
+        val redoExact = setOf(
+            "redo", "redo that", "redo this", "redo koro", "redo kore dao",
+            "রিডু", "রিডু করো", "রিডু কর"
+        )
+        if (lower in redoExact) {
+            return VoiceCommand.RedoAction
+        }
+        val spaceExact = setOf(
+            "space", "space bar", "spacebar", "insert space", "add space", "space dao", "ekta space dao",
+            "স্পেস", "স্পেস দাও", "একটা স্পেস দাও"
+        )
+        if (lower in spaceExact) {
+            return VoiceCommand.InsertSpace
         }
 
         // 5. Enter / New Line & Cursor Navigation (EN + Bangla + Banglish)
@@ -354,6 +389,22 @@ object VoiceCommandParser {
             )
         ) {
             return VoiceCommand.OpenKeyboard
+        }
+        if (lower in setOf(
+                "close keyboard", "hide keyboard", "dismiss keyboard", "keyboard close", "keyboard hide",
+                "keyboard bondho koro", "keyboard bondho", "keyboard ta bondho koro", "keyboard namaw",
+                "কিবোর্ড বন্ধ করো", "কিবোর্ড বন্ধ", "কিবোর্ড লুকাও", "কিবোর্ড হাইড করো"
+            )
+        ) {
+            return VoiceCommand.CloseKeyboard
+        }
+        if (lower in setOf(
+                "voice on", "turn on voice", "turn voice on", "mic on", "turn on mic", "start voice",
+                "start listening", "voice chalu koro", "mic chalu koro", "voice on koro",
+                "ভয়েস চালু করো", "ভয়েস অন করো", "মাইক চালু করো", "মাইক অন করো"
+            )
+        ) {
+            return VoiceCommand.StartVoice
         }
 
         // 7. Clear ALL text (strict — never fires on "আগের শব্দটা মুছে দাও" or narrative dictation)
@@ -575,6 +626,9 @@ class SpeechAndTtsManager(private val context: Context) {
     private val _isTtsSpeaking = MutableStateFlow(false)
     val isTtsSpeaking: StateFlow<Boolean> = _isTtsSpeaking.asStateFlow()
 
+    private val _ttsCompletionCounter = MutableStateFlow(0L)
+    val ttsCompletionCounter: StateFlow<Long> = _ttsCompletionCounter.asStateFlow()
+
     private var speechRecognizer: SpeechRecognizer? = null
     private var tts: TextToSpeech? = null
     private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
@@ -588,6 +642,12 @@ class SpeechAndTtsManager(private val context: Context) {
     private var ttsGeneration = 0L
     @Volatile
     private var activeUtteranceId: String? = null
+    @Volatile
+    private var stoppedByUser = false
+    @Volatile
+    private var lastRecognizedErrorCode: Int? = null
+
+    val lastErrorCode: Int? get() = lastRecognizedErrorCode
 
     private data class PendingSpeech(
         val text: String,
@@ -683,6 +743,7 @@ class SpeechAndTtsManager(private val context: Context) {
                         }
                         activeUtteranceId = null
                         _isTtsSpeaking.value = false
+                        _ttsCompletionCounter.value = _ttsCompletionCounter.value + 1L
                         if (!isListening()) abandonAudioFocus()
                         VoicePipelineLog.record("TTS_DONE", utteranceId.orEmpty())
                     }
@@ -695,6 +756,7 @@ class SpeechAndTtsManager(private val context: Context) {
                         }
                         activeUtteranceId = null
                         _isTtsSpeaking.value = false
+                        _ttsCompletionCounter.value = _ttsCompletionCounter.value + 1L
                         if (!isListening()) abandonAudioFocus()
                         VoicePipelineLog.record("TTS_ERROR", "utterance=${utteranceId.orEmpty()}")
                     }
@@ -706,6 +768,7 @@ class SpeechAndTtsManager(private val context: Context) {
                         }
                         activeUtteranceId = null
                         _isTtsSpeaking.value = false
+                        _ttsCompletionCounter.value = _ttsCompletionCounter.value + 1L
                         if (!isListening()) abandonAudioFocus()
                         VoicePipelineLog.record("TTS_ERROR", "code=$errorCode")
                     }
@@ -796,6 +859,8 @@ class SpeechAndTtsManager(private val context: Context) {
             _voiceState.value is VoiceUiState.Processing
 
     fun startListening(languageTag: String = "en-US") {
+        stoppedByUser = false
+        lastRecognizedErrorCode = null
         stopSpeaking() // Clean barge-in if TTS was speaking
         val gen = ++listenGeneration
         if (isInPhoneCall()) {
@@ -847,10 +912,15 @@ class SpeechAndTtsManager(private val context: Context) {
                     VoicePipelineLog.record("MIC_END_OF_SPEECH", "Processing stream")
                 }
                 override fun onError(error: Int) {
-                    if (gen != listenGeneration) {
+                    if (gen != listenGeneration || stoppedByUser) {
                         VoicePipelineLog.record("STALE_CALLBACK_IGNORED", "onError=$error")
                         return
                     }
+                    lastRecognizedErrorCode = error
+                    try {
+                        speechRecognizer?.destroy()
+                        speechRecognizer = null
+                    } catch (_: Throwable) {}
                     abandonAudioFocus()
                     VoicePipelineLog.record("MIC_ERROR", "code=$error")
                     val msg = when (error) {
@@ -870,10 +940,15 @@ class SpeechAndTtsManager(private val context: Context) {
                     _voiceState.value = VoiceUiState.Error(msg)
                 }
                 override fun onResults(results: Bundle?) {
-                    if (gen != listenGeneration) {
+                    if (gen != listenGeneration || stoppedByUser) {
                         VoicePipelineLog.record("STALE_CALLBACK_IGNORED", "onResults")
                         return
                     }
+                    lastRecognizedErrorCode = null
+                    try {
+                        speechRecognizer?.destroy()
+                        speechRecognizer = null
+                    } catch (_: Throwable) {}
                     abandonAudioFocus()
                     val candidates = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION).orEmpty()
                     val (selected, cmd) = VoiceCommandParser.parseBest(candidates)
@@ -891,7 +966,7 @@ class SpeechAndTtsManager(private val context: Context) {
                     }
                 }
                 override fun onPartialResults(partialResults: Bundle?) {
-                    if (gen != listenGeneration) {
+                    if (gen != listenGeneration || stoppedByUser) {
                         VoicePipelineLog.record("STALE_CALLBACK_IGNORED", "onPartialResults")
                         return
                     }
@@ -906,6 +981,8 @@ class SpeechAndTtsManager(private val context: Context) {
             val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE, languageTag)
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, languageTag)
+                putExtra(RecognizerIntent.EXTRA_ONLY_RETURN_LANGUAGE_PREFERENCE, false)
                 putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
                 putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
                 putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1500L)
@@ -916,6 +993,10 @@ class SpeechAndTtsManager(private val context: Context) {
             recognizer.startListening(intent)
         } catch (e: Exception) {
             if (gen == listenGeneration) {
+                try {
+                    speechRecognizer?.destroy()
+                    speechRecognizer = null
+                } catch (_: Throwable) {}
                 abandonAudioFocus()
                 VoicePipelineLog.record("MIC_EXCEPTION", e::class.simpleName ?: "Exception")
                 _voiceState.value = VoiceUiState.Error(e.localizedMessage ?: "Failed to start voice input.")
@@ -923,7 +1004,10 @@ class SpeechAndTtsManager(private val context: Context) {
         }
     }
 
+    fun isStoppedByUser(): Boolean = stoppedByUser
+
     fun stopListening() {
+        stoppedByUser = true
         listenGeneration++
         try {
             speechRecognizer?.cancel()
@@ -938,6 +1022,7 @@ class SpeechAndTtsManager(private val context: Context) {
     }
 
     fun cancelListening() {
+        stoppedByUser = true
         listenGeneration++
         try {
             speechRecognizer?.cancel()

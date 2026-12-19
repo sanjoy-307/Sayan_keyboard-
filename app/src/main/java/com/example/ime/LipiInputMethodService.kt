@@ -1,8 +1,11 @@
 package com.example.ime
 
+import android.content.BroadcastReceiver
 import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.inputmethodservice.InputMethodService
 import android.os.Build
 import android.text.InputType
@@ -95,6 +98,15 @@ class LipiInputMethodService :
     private var clipboardManager: ClipboardManager? = null
     private var voiceTranslateJob: Job? = null
     private var activeEditorInfo: EditorInfo? = null
+    private var screenOffReceiverRegistered = false
+
+    private val screenOffReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action == Intent.ACTION_SCREEN_OFF) {
+                cleanupInputSession()
+            }
+        }
+    }
 
     private val clipListener = ClipboardManager.OnPrimaryClipChangedListener {
         if (currentPrefs.incognitoMode ||
@@ -168,10 +180,12 @@ class LipiInputMethodService :
 
         serviceScope.launch {
             speechTts.voiceState.collect { voiceState ->
-                if (voiceState is VoiceUiState.Error && universalVoiceEngine.state.value.isMicActive) {
-                    universalVoiceEngine.stopSession(
-                        generateSummaryIfMeeting = false,
-                        errorReason = voiceState.message
+                if (voiceState is VoiceUiState.Error &&
+                    (universalVoiceEngine.state.value.isMicActive || universalVoiceEngine.state.value.isAutoLoopActive)
+                ) {
+                    universalVoiceEngine.onRecognitionTransientError(
+                        errorCode = speechTts.lastErrorCode,
+                        message = voiceState.message
                     )
                 }
                 when (voiceState) {
@@ -240,6 +254,16 @@ class LipiInputMethodService :
                                     }
                                 }
                             }
+                            is VoiceCommand.CutText -> {
+                                if (controller.state.value.isPasswordProtected) {
+                                    controller.showInlineStatus("Cut blocked in password fields.")
+                                } else {
+                                    val ic = currentInputConnection
+                                    ic?.finishComposingText()
+                                    val ok = ic?.performContextMenuAction(android.R.id.cut) == true
+                                    controller.showInlineStatus(if (ok) "Cut text." else "Select text first to cut.")
+                                }
+                            }
                             is VoiceCommand.PasteText -> {
                                 val pasted = clipboardManager?.primaryClip?.getItemAt(0)
                                     ?.coerceToText(this@LipiInputMethodService)?.toString().orEmpty()
@@ -250,6 +274,17 @@ class LipiInputMethodService :
                                     controller.showInlineStatus("Pasted from clipboard.")
                                 }
                             }
+                            is VoiceCommand.UndoAction -> {
+                                val ok = currentInputConnection?.performContextMenuAction(android.R.id.undo) == true
+                                controller.showInlineStatus(if (ok) "Undid last edit." else "Undo unavailable in this field.")
+                            }
+                            is VoiceCommand.RedoAction -> {
+                                val ok = currentInputConnection?.performContextMenuAction(android.R.id.redo) == true
+                                controller.showInlineStatus(if (ok) "Redid edit." else "Redo unavailable in this field.")
+                            }
+                            is VoiceCommand.InsertSpace -> {
+                                controller.onSpaceTap()
+                            }
                             is VoiceCommand.NewLine -> {
                                 controller.onEnterTap()
                             }
@@ -259,6 +294,13 @@ class LipiInputMethodService :
                             is VoiceCommand.OpenKeyboard -> {
                                 controller.setSubPanel(KeyboardSubPanel.LETTERS)
                                 controller.showInlineStatus("Opened Keyboard.")
+                            }
+                            is VoiceCommand.CloseKeyboard -> {
+                                cleanupInputSession()
+                                requestHideSelf(0)
+                            }
+                            is VoiceCommand.StartVoice -> {
+                                startVoiceForActiveLayout()
                             }
                             is VoiceCommand.SwitchBangla -> switchLayoutFromVoice(KeyboardLayoutKind.BANGLA_PHONETIC, "Switched to Bangla.")
                             is VoiceCommand.SwitchEnglish -> switchLayoutFromVoice(KeyboardLayoutKind.ENGLISH_QWERTY, "Switched to English QWERTY.")
@@ -362,6 +404,32 @@ class LipiInputMethodService :
 
         clipboardManager = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
         clipboardManager?.addPrimaryClipChangedListener(clipListener)
+        runCatching {
+            val filter = IntentFilter(Intent.ACTION_SCREEN_OFF)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                registerReceiver(screenOffReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                @Suppress("DEPRECATION")
+                registerReceiver(screenOffReceiver, filter)
+            }
+            screenOffReceiverRegistered = true
+        }
+    }
+
+    private fun speechLocaleForLayout(layout: KeyboardLayoutKind): String = when (layout) {
+        KeyboardLayoutKind.BANGLA_PHONETIC,
+        KeyboardLayoutKind.BANGLA_FIXED,
+        KeyboardLayoutKind.BANGLA_PROVAT,
+        KeyboardLayoutKind.BANGLA_NATIONAL,
+        KeyboardLayoutKind.BANGLA_CUSTOM -> "bn-BD"
+        KeyboardLayoutKind.HINDI_DEVANAGARI -> "hi-IN"
+        KeyboardLayoutKind.ARABIC_STANDARD -> "ar-SA"
+        KeyboardLayoutKind.BANGLISH_HYBRID,
+        KeyboardLayoutKind.ENGLISH_QWERTY -> "en-US"
+    }
+
+    private fun startVoiceForActiveLayout() {
+        speechTts.startListening(speechLocaleForLayout(controller.state.value.activeLayout))
     }
 
     private fun switchLayoutFromVoice(kind: KeyboardLayoutKind, notice: String) {
@@ -413,11 +481,12 @@ class LipiInputMethodService :
         val extra = newSubtype.extraValue.orEmpty()
         val langTag = newSubtype.languageTag.orEmpty().lowercase()
         val mapped = when {
-            extra == "banglish" -> KeyboardLayoutKind.BANGLA_PHONETIC
+            extra == "banglish" -> KeyboardLayoutKind.BANGLISH_HYBRID
             extra == "bn_phonetic" -> KeyboardLayoutKind.BANGLA_PHONETIC
             extra == "hi_devanagari" -> KeyboardLayoutKind.HINDI_DEVANAGARI
             extra == "ar_standard" -> KeyboardLayoutKind.ARABIC_STANDARD
             extra == "en_qwerty" -> KeyboardLayoutKind.ENGLISH_QWERTY
+            langTag.startsWith("bn-latn") -> KeyboardLayoutKind.BANGLISH_HYBRID
             langTag.startsWith("bn") -> KeyboardLayoutKind.BANGLA_PHONETIC
             langTag.startsWith("hi") -> KeyboardLayoutKind.HINDI_DEVANAGARI
             langTag.startsWith("ar") -> KeyboardLayoutKind.ARABIC_STANDARD
@@ -493,21 +562,11 @@ class LipiInputMethodService :
                         onVoiceTap = {
                             if (speechTts.isListening()) {
                                 speechTts.stopListening()
-                                if (universalVoiceEngine.state.value.isMicActive) {
+                                if (universalVoiceEngine.state.value.isMicActive || universalVoiceEngine.state.value.isAutoLoopActive) {
                                     universalVoiceEngine.stopSession(generateSummaryIfMeeting = false)
                                 }
                             } else {
-                                val tag = when (controller.state.value.activeLayout) {
-                                    KeyboardLayoutKind.BANGLA_PHONETIC,
-                                    KeyboardLayoutKind.BANGLA_FIXED,
-                                    KeyboardLayoutKind.BANGLA_PROVAT,
-                                    KeyboardLayoutKind.BANGLA_NATIONAL,
-                                    KeyboardLayoutKind.BANGLA_CUSTOM -> "bn-BD"
-                                    KeyboardLayoutKind.HINDI_DEVANAGARI -> "hi-IN"
-                                    KeyboardLayoutKind.ARABIC_STANDARD -> "ar-SA"
-                                    else -> "en-US"
-                                }
-                                speechTts.startListening(tag)
+                                startVoiceForActiveLayout()
                             }
                         },
                         onSpeakDraftTap = {
@@ -673,6 +732,11 @@ class LipiInputMethodService :
         }
     }
 
+    override fun onWindowHidden() {
+        super.onWindowHidden()
+        cleanupInputSession()
+    }
+
     override fun onFinishInputView(finishingInput: Boolean) {
         super.onFinishInputView(finishingInput)
         cleanupInputSession()
@@ -688,6 +752,10 @@ class LipiInputMethodService :
     }
 
     override fun onDestroy() {
+        if (screenOffReceiverRegistered) {
+            runCatching { unregisterReceiver(screenOffReceiver) }
+            screenOffReceiverRegistered = false
+        }
         clipboardManager?.removePrimaryClipChangedListener(clipListener)
         if (::universalVoiceEngine.isInitialized) {
             universalVoiceEngine.release()

@@ -79,6 +79,7 @@ class KeyboardController(
     private var aiStartLayout: KeyboardLayoutKind? = null
     private var pendingAutocorrectSwap: Pair<String, String>? = null
     private var lastAutocorrectSwap: Pair<String, String>? = null
+    private var cachedBeforeCursor: String = ""
 
     private val _state = MutableStateFlow(KeyboardUiState())
     val state: StateFlow<KeyboardUiState> = _state.asStateFlow()
@@ -92,6 +93,7 @@ class KeyboardController(
         lastAutocorrectSwap = null
         inputBridge = bridge
         val snapshot = bridge.getContextSnapshot()
+        cachedBeforeCursor = snapshot.textBeforeCursor.takeLast(300)
         val noCorrectField = snapshot.isPasswordField ||
             snapshot.isEmailField ||
             snapshot.isNumericField ||
@@ -107,7 +109,7 @@ class KeyboardController(
             canApplyAiPreview = false,
             isAiRunning = false
         )
-        refreshSuggestions("")
+        refreshSuggestions("", includeHeavyAnalysis = true)
     }
 
     fun currentHostAttachEpoch(): Long = hostAttachEpoch
@@ -138,6 +140,7 @@ class KeyboardController(
         pendingAutocorrectSwap = null
         lastAutocorrectSwap = null
         commitComposingRaw()
+        cachedBeforeCursor = ""
         _state.value = _state.value.copy(
             isAiRunning = false,
             aiInlinePreview = null,
@@ -244,24 +247,35 @@ class KeyboardController(
             val nextComposing = current.composingWord + ch
             if (current.isPasswordProtected) {
                 bridge.commitText(ch)
+                cachedBeforeCursor = (cachedBeforeCursor + ch).takeLast(300)
+                val nextShift = if (current.isShifted && !current.isCapsLock) false else current.isShifted
+                val latencyMs = ((System.nanoTime() - t0) / 1_000_000L).coerceAtLeast(1L)
+                _state.value = current.copy(
+                    composingWord = "",
+                    isShifted = nextShift,
+                    suggestions = emptyList(),
+                    lastCommitLatencyMs = latencyMs
+                )
             } else {
                 bridge.setComposingText(nextComposing)
-            }
-            val nextShift = if (current.isShifted && !current.isCapsLock) false else current.isShifted
-            val latencyMs = ((System.nanoTime() - t0) / 1_000_000L).coerceAtLeast(1L)
-            _state.value = current.copy(
-                composingWord = if (current.isPasswordProtected) "" else nextComposing,
-                isShifted = nextShift,
-                lastCommitLatencyMs = latencyMs
-            )
-            if (!current.isPasswordProtected) {
-                refreshSuggestions(nextComposing)
+                val nextShift = if (current.isShifted && !current.isCapsLock) false else current.isShifted
+                val nextSuggestions = dictionary.suggestForPrefix(nextComposing, current.activeLayout, limit = 3)
+                val latencyMs = ((System.nanoTime() - t0) / 1_000_000L).coerceAtLeast(1L)
+                // Single atomic state update per keystroke — zero cross-process IPC on typing hot path
+                _state.value = current.copy(
+                    composingWord = nextComposing,
+                    isShifted = nextShift,
+                    suggestions = nextSuggestions,
+                    lastCommitLatencyMs = latencyMs
+                )
             }
         } else {
             commitComposingSmart()
             bridge.commitText(ch)
+            cachedBeforeCursor = (cachedBeforeCursor + ch).takeLast(300)
             val latencyMs = ((System.nanoTime() - t0) / 1_000_000L).coerceAtLeast(1L)
             _state.value = _state.value.copy(lastCommitLatencyMs = latencyMs)
+            refreshSuggestions("", includeHeavyAnalysis = true)
             inspectContextPrivacy()
         }
     }
@@ -285,15 +299,16 @@ class KeyboardController(
             commitComposingSmart()
         }
         bridge.commitText(" ")
+        cachedBeforeCursor = (cachedBeforeCursor + " ").takeLast(300)
         pendingAutocorrectSwap?.let { (orig, resolved) ->
             lastAutocorrectSwap = orig to "$resolved "
             pendingAutocorrectSwap = null
         }
-        refreshSuggestions("")
+        refreshSuggestions("", includeHeavyAnalysis = true)
         inspectContextPrivacy()
     }
 
-    fun onBackspaceTap() {
+    fun onBackspaceTap(fastRepeat: Boolean = false) {
         val bridge = inputBridge ?: return
         val current = _state.value
         if (current.composingWord.isNotEmpty()) {
@@ -306,25 +321,53 @@ class KeyboardController(
             } else {
                 bridge.setComposingText(trimmed)
             }
-            _state.value = current.copy(composingWord = trimmed)
-            refreshSuggestions(trimmed)
+            if (fastRepeat) {
+                _state.value = current.copy(composingWord = trimmed)
+            } else {
+                val nextSuggestions = if (trimmed.isNotEmpty()) {
+                    dictionary.suggestForPrefix(trimmed, current.activeLayout, limit = 3)
+                } else {
+                    dictionary.predictNextWords(previousCommittedWord.orEmpty(), current.activeLayout, cachedBeforeCursor)
+                }
+                _state.value = current.copy(
+                    composingWord = trimmed,
+                    suggestions = if (current.isPasswordProtected) emptyList() else nextSuggestions
+                )
+            }
         } else {
-            val before = bridge.getContextSnapshot().textBeforeCursor
-            val swap = lastAutocorrectSwap
+            val before = if (cachedBeforeCursor.isNotEmpty() || fastRepeat) {
+                cachedBeforeCursor
+            } else {
+                bridge.getContextSnapshot().textBeforeCursor.also { cachedBeforeCursor = it.takeLast(300) }
+            }
+            val swap = if (fastRepeat) null else lastAutocorrectSwap
             if (swap != null && before.endsWith(swap.second)) {
                 lastAutocorrectSwap = null
                 bridge.deleteSurrounding(swap.second.length, 0)
                 bridge.commitText(swap.first)
-                refreshSuggestions("")
+                cachedBeforeCursor = (before.dropLast(swap.second.length) + swap.first).takeLast(300)
+                refreshSuggestions("", includeHeavyAnalysis = false)
                 inspectContextPrivacy()
                 return
             }
             lastAutocorrectSwap = null
             val deleteUnits = if (before.isNotEmpty()) trailingDeletionCodeUnitCount(before) else 1
             bridge.deleteSurrounding(deleteUnits, 0)
-            refreshSuggestions("")
-            inspectContextPrivacy()
+            cachedBeforeCursor = if (before.length >= deleteUnits) before.dropLast(deleteUnits) else ""
+            if (!fastRepeat) {
+                refreshSuggestions("", includeHeavyAnalysis = false)
+                inspectContextPrivacy()
+            }
         }
+    }
+
+    fun onBackspaceHoldEnded() {
+        val bridge = inputBridge ?: return
+        if (_state.value.composingWord.isEmpty()) {
+            cachedBeforeCursor = bridge.getContextSnapshot().textBeforeCursor.takeLast(300)
+        }
+        refreshSuggestions(_state.value.composingWord, includeHeavyAnalysis = true)
+        inspectContextPrivacy()
     }
 
     fun onBackspaceWord() {
@@ -334,17 +377,21 @@ class KeyboardController(
             bridge.setComposingText("")
             bridge.finishComposing()
             _state.value = current.copy(composingWord = "")
-            refreshSuggestions("")
+            refreshSuggestions("", includeHeavyAnalysis = false)
             return
         }
         val before = bridge.getContextSnapshot().textBeforeCursor
-        if (before.isEmpty()) return
+        if (before.isEmpty()) {
+            cachedBeforeCursor = ""
+            return
+        }
         var idx = before.length
         while (idx > 0 && before[idx - 1].isWhitespace()) idx--
         while (idx > 0 && !before[idx - 1].isWhitespace()) idx--
         val deleteCount = (before.length - idx).coerceAtLeast(1)
         bridge.deleteSurrounding(deleteCount, 0)
-        refreshSuggestions("")
+        cachedBeforeCursor = before.dropLast(deleteCount).takeLast(300)
+        refreshSuggestions("", includeHeavyAnalysis = true)
         inspectContextPrivacy()
     }
 
@@ -367,17 +414,19 @@ class KeyboardController(
         lastAutocorrectSwap = null
         commitComposingSmart()
         inputBridge?.performEnter()
-        refreshSuggestions("")
+        cachedBeforeCursor = (cachedBeforeCursor + "\n").takeLast(300)
+        refreshSuggestions("", includeHeavyAnalysis = true)
     }
 
     fun onSuggestionTap(word: String) {
         val bridge = inputBridge ?: return
         lastAutocorrectSwap = null
         bridge.commitText("$word ")
+        cachedBeforeCursor = (cachedBeforeCursor + "$word ").takeLast(300)
         learnIfAllowed(word)
         previousCommittedWord = word
         _state.value = _state.value.copy(composingWord = "")
-        refreshSuggestions("")
+        refreshSuggestions("", includeHeavyAnalysis = true)
         inspectContextPrivacy()
     }
 
@@ -390,8 +439,10 @@ class KeyboardController(
             if (_state.value.composingWord.isNotEmpty()) {
                 commitComposingRaw()
                 bridge.commitText(" ")
+                cachedBeforeCursor = (cachedBeforeCursor + " ").takeLast(300)
             }
             bridge.commitText("$best ")
+            cachedBeforeCursor = (cachedBeforeCursor + "$best ").takeLast(300)
             learnIfAllowed(best)
             previousCommittedWord = best
             _state.value = _state.value.copy(
@@ -402,9 +453,10 @@ class KeyboardController(
     }
 
     fun onExternalSelectionCleared() {
+        cachedBeforeCursor = inputBridge?.getContextSnapshot()?.textBeforeCursor?.takeLast(300).orEmpty()
         if (_state.value.composingWord.isNotEmpty()) {
             _state.value = _state.value.copy(composingWord = "")
-            refreshSuggestions("")
+            refreshSuggestions("", includeHeavyAnalysis = false)
         }
     }
 
@@ -417,7 +469,8 @@ class KeyboardController(
         lastAutocorrectSwap = null
         commitComposingRaw()
         inputBridge?.commitText(text)
-        refreshSuggestions("")
+        cachedBeforeCursor = (cachedBeforeCursor + text).takeLast(300)
+        refreshSuggestions("", includeHeavyAnalysis = true)
         inspectContextPrivacy()
     }
 
@@ -454,12 +507,13 @@ class KeyboardController(
         aiStartHostEpoch = -1L
         aiSourceSnapshotText = null
         aiStartLayout = null
+        cachedBeforeCursor = newText.takeLast(300)
         _state.value = _state.value.copy(
             composingWord = "",
             aiInlinePreview = null,
             canApplyAiPreview = false
         )
-        refreshSuggestions("")
+        refreshSuggestions("", includeHeavyAnalysis = true)
         inspectContextPrivacy()
     }
 
@@ -683,6 +737,7 @@ class KeyboardController(
             }
         }
         bridge.commitText(resolved)
+        cachedBeforeCursor = (cachedBeforeCursor + resolved).takeLast(300)
         if (resolved != word && !layout.name.startsWith("BANGLA_PHONETIC")) {
             pendingAutocorrectSwap = word to resolved
         } else {
@@ -698,6 +753,7 @@ class KeyboardController(
         val word = _state.value.composingWord
         if (word.isNotEmpty()) {
             bridge.commitText(word)
+            cachedBeforeCursor = (cachedBeforeCursor + word).takeLast(300)
             _state.value = _state.value.copy(composingWord = "")
         }
     }
@@ -718,27 +774,32 @@ class KeyboardController(
         }
     }
 
-    private fun refreshSuggestions(prefix: String) {
-        if (_state.value.isPasswordProtected) {
-            _state.value = _state.value.copy(suggestions = emptyList())
+    private fun refreshSuggestions(prefix: String, includeHeavyAnalysis: Boolean = false) {
+        val current = _state.value
+        if (current.isPasswordProtected) {
+            _state.value = current.copy(suggestions = emptyList())
             return
         }
-        val fullBefore = inputBridge?.getContextSnapshot()?.textBeforeCursor.orEmpty()
+        val fullBefore = cachedBeforeCursor
         val list = if (prefix.isNotEmpty()) {
-            dictionary.suggestForPrefix(prefix, _state.value.activeLayout, limit = 3)
+            dictionary.suggestForPrefix(prefix, current.activeLayout, limit = 3)
         } else {
-            dictionary.predictNextWords(previousCommittedWord.orEmpty(), _state.value.activeLayout, fullBefore)
+            dictionary.predictNextWords(previousCommittedWord.orEmpty(), current.activeLayout, fullBefore)
         }
-        val fullText = fullBefore + prefix
-        _state.value = _state.value.copy(
-            suggestions = list,
-            contextualEmojis = dictionary.suggestContextualEmojis(fullText),
-            languageDetection = LanguageDetector.detect(fullText)
-        )
+        if (includeHeavyAnalysis) {
+            val fullText = fullBefore + prefix
+            _state.value = current.copy(
+                suggestions = list,
+                contextualEmojis = dictionary.suggestContextualEmojis(fullText),
+                languageDetection = LanguageDetector.detect(fullText)
+            )
+        } else {
+            _state.value = current.copy(suggestions = list)
+        }
     }
 
     private fun inspectContextPrivacy() {
-        val text = inputBridge?.getContextSnapshot()?.textBeforeCursor.orEmpty()
+        val text = cachedBeforeCursor
         val assessment = SensitiveDataDetector.inspect(text)
         _state.value = _state.value.copy(
             sensitiveWarning = if (assessment.hasSensitiveData) {
