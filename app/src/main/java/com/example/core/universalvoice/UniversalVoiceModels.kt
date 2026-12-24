@@ -19,15 +19,34 @@ enum class UniversalVoiceScenario(
     val emoji: String,
     val subtitle: String
 ) {
+    MOVIE("Movie", "🎬", "Subtitle or speaker-mic translation (DRM protected audio noted honestly)"),
+    DRAMA("Drama", "📺", "Dialogue subtitles & continuous turn-based drama translation"),
+    VIDEO("Video", "🎥", "Video clip / speaker-mic transcription & live translated captions"),
+    MEETING("Meeting", "🎤", "Live transcription, speaker labels, notes & AI summary"),
+    CONVERSATION("Conversation", "🗣️", "Two-way real-time turn-based interpreter"),
+    LIVE_TRANSLATION("Live Translation", "🌐", "Continuous live speech detection, translation & captions"),
+    // Legacy/extended modes preserved for compatibility
     MOVIE_VIDEO("Movie / Video", "🎬", "Subtitle or speaker-mic translation (DRM audio protected)"),
-    MEETING("Meeting", "🎧", "Multi-speaker labels + end-of-session transcript & summary"),
     PHONE_CALL("Phone Call", "📞", "Honest capability check + speaker/mic alternative"),
-    CONVERSATION("Conversation", "💬", "Two-way real-time turn-based interpreter"),
     SUPPORTED_APP("Supported App", "📱", "WhatsApp, Messenger, Telegram, SMS & Meet workflows"),
     LIVE_SPEECH("Live Speech", "🎤", "Continuous turn-based microphone translation"),
     PRESENTATION("Presentation", "🖥", "Live audience subtitle & translated speech"),
     SUBTITLE_TEXT("Subtitle / Text", "📝", "Instant live captioning & typed text translation"),
-    CAMERA_CONVERSATION("Camera Conversation", "📷", "Visual OCR & document translation via AI Lab")
+    CAMERA_CONVERSATION("Camera Conversation", "📷", "Visual OCR & document translation via AI Lab");
+
+    fun isMediaScenario(): Boolean =
+        this == MOVIE || this == DRAMA || this == VIDEO || this == MOVIE_VIDEO
+
+    companion object {
+        val primaryModes: List<UniversalVoiceScenario> = listOf(
+            MOVIE,
+            DRAMA,
+            VIDEO,
+            MEETING,
+            CONVERSATION,
+            LIVE_TRANSLATION
+        )
+    }
 }
 
 enum class AudioCaptureCapability(val badge: String, val shortLabel: String) {
@@ -116,10 +135,15 @@ object UniversalVoiceLanguages {
             detected.languageCode.startsWith("ar") -> byCode("ar")
             detected.languageCode.startsWith("ru") -> byCode("ru")
             detected.languageCode.startsWith("ko") -> byCode("ko")
+            detected.languageCode == "ja" -> byCode("ja")
+            detected.languageCode == "zh" -> byCode("zh")
             detected.languageCode.startsWith("zh-ja") -> {
                 val hasHiraganaKatakana = text.any { it.code in 0x3040..0x30FF }
                 if (hasHiraganaKatakana) byCode("ja") else byCode("zh")
             }
+            detected.languageCode.startsWith("es") -> byCode("es")
+            detected.languageCode.startsWith("fr") -> byCode("fr")
+            detected.languageCode.startsWith("de") -> byCode("de")
             else -> byCode("en")
         }
     }
@@ -169,6 +193,8 @@ data class UniversalVoiceUiState(
     val activeDirection: ConversationDirection = ConversationDirection.OTHER_TO_USER,
     val activeSpeakerLabel: String = "Speaker 1",
     val detectedSourceLangCode: String = "en",
+    val activeRecognitionLangCode: String = "en",
+    val activeTargetLangCode: String = "bn",
     val lastOriginalText: String = "",
     val lastTranslatedText: String = "",
     val isTranslatingChunk: Boolean = false,
@@ -182,6 +208,7 @@ data class UniversalVoiceUiState(
     val statusMessage: String? = null,
     val errorMessage: String? = null,
     val segments: List<TranscriptSegment> = emptyList(),
+    val meetingNotes: String = "",
     val latestSessionSummary: UniversalVoiceSessionSummary? = null,
     val savedSessionHistory: List<UniversalVoiceSessionSummary> = emptyList(),
     val isGeneratingSummary: Boolean = false,
@@ -197,4 +224,7 @@ data class UniversalVoiceUiState(
 
     val detectedSourceLanguage: SupportedTranslationLanguage
         get() = UniversalVoiceLanguages.byCode(detectedSourceLangCode)
+
+    val activeTargetLanguage: SupportedTranslationLanguage
+        get() = UniversalVoiceLanguages.byCode(activeTargetLangCode)
 }

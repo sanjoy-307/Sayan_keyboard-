@@ -1,10 +1,15 @@
 package com.example.ui.screens
 
 import android.Manifest
+import android.content.ActivityNotFoundException
 import android.content.pm.PackageManager
+import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.FileProvider
+import com.example.core.multimodal.DocumentMediaLoader
+import java.io.File
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -25,6 +30,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.CloudDone
 import androidx.compose.material.icons.filled.Description
@@ -47,10 +53,12 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -67,6 +75,7 @@ import com.example.core.language.BanglishTransliterator
 import com.example.core.language.LanguageDetector
 import com.example.core.language.LanguageRegistry
 import com.example.core.multimodal.VoiceUiState
+import com.example.ime.StudioSmartReplyCard
 import com.example.ui.AiLabState
 import com.example.ui.ImageGenUiState
 import com.example.ui.LipiStudioViewModel
@@ -88,9 +97,16 @@ fun AiMultimodalLabScreen(
     val docSummary by viewModel.loadedDocSummary.collectAsStateWithLifecycle()
     val imageGenState by viewModel.imageGenState.collectAsStateWithLifecycle()
     val voiceState by viewModel.voiceState.collectAsStateWithLifecycle()
+    val openAiLabTrigger by viewModel.openAiLabTrigger.collectAsStateWithLifecycle()
 
     var sectionIndex by remember { mutableIntStateOf(0) }
-    val sections = listOf("Writer & Verify", "Translate & 200+", "Vision OCR & PDF", "Stickers & Voice")
+    val sections = listOf("Smart Reply & Writer", "Translate & 200+", "Vision OCR & PDF", "Stickers & Voice")
+
+    LaunchedEffect(openAiLabTrigger) {
+        if (openAiLabTrigger > 0) {
+            sectionIndex = 0
+        }
+    }
 
     Column(
         modifier = modifier
@@ -124,9 +140,17 @@ fun AiMultimodalLabScreen(
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             when (sectionIndex) {
-                0 -> WriterAndVerifySection(viewModel, aiState, intentVerify, isIntentVerifying)
+                0 -> WriterAndVerifySection(
+                    viewModel = viewModel,
+                    prefs = prefs,
+                    aiState = aiState,
+                    intentVerify = intentVerify,
+                    isIntentVerifying = isIntentVerifying,
+                    onOpenCameraOcr = { sectionIndex = 2 }
+                )
                 1 -> TranslateAndLanguagesSection(
                     viewModel = viewModel,
+                    prefs = prefs,
                     downloadedPacks = prefs.downloadedLanguagePacks,
                     aiState = aiState,
                     onOpenCameraOcr = { sectionIndex = 2 }
@@ -134,6 +158,7 @@ fun AiMultimodalLabScreen(
                 2 -> VisionOcrPdfSection(
                     context = context,
                     viewModel = viewModel,
+                    cameraOcrEnabled = prefs.cameraOcrEnabled,
                     selectedBitmap = selectedBitmap,
                     docSummary = docSummary,
                     multimodalState = multimodalState
@@ -154,16 +179,136 @@ fun AiMultimodalLabScreen(
 @Composable
 private fun WriterAndVerifySection(
     viewModel: LipiStudioViewModel,
+    prefs: com.example.data.local.KeyboardPreferences,
     aiState: AiLabState,
     intentVerify: Result<com.example.core.ai.IntentAndVerificationResult>?,
-    isIntentVerifying: Boolean
+    isIntentVerifying: Boolean,
+    onOpenCameraOcr: () -> Unit
 ) {
+    val kbState by viewModel.keyboardUiState.collectAsStateWithLifecycle()
+    var appliedNotice by remember { mutableStateOf<String?>(null) }
+    var showUniversalVoice by remember { mutableStateOf(false) }
     var draftInput by remember { mutableStateOf("") }
     val actions = listOf(
         "Grammar & Spelling", "Spell Fix", "Rewrite", "Formal", "Professional", "Casual",
         "Friendly", "Polite", "Shorten", "Expand", "Summarize", "Creative",
-        "Explain", "Improve", "Email Writer", "Smart Reply"
+        "Explain", "Improve", "Email Writer"
     )
+
+    if (!prefs.smartReplyEnabled) {
+        Card(
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+            shape = RoundedCornerShape(16.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("studio_sr_disabled_card")
+        ) {
+            Text(
+                text = "Smart Reply is turned OFF in Settings → Feature Controls.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(14.dp)
+            )
+        }
+    } else {
+        StudioSmartReplyCard(
+            sourceText = kbState.smartReplySourceText,
+            isEmail = kbState.smartReplyIsEmail,
+            languageChoice = kbState.smartReplyLanguage,
+            styleChoice = kbState.smartReplyStyle,
+            state = kbState.smartReplyState,
+            selectedIndex = kbState.smartReplySelectedIndex,
+            onSourceChange = {
+                appliedNotice = null
+                viewModel.keyboardController.setSmartReplySourceText(it)
+            },
+            onEmailToggle = { viewModel.keyboardController.setSmartReplyEmailMode(it) },
+            onLanguageChange = { viewModel.keyboardController.setSmartReplyLanguage(it) },
+            onStyleChange = { viewModel.keyboardController.setSmartReplyStyle(it) },
+            onPasteClick = {
+                appliedNotice = null
+                viewModel.keyboardController.loadAuthorizedContextForSmartReply(viewModel.readClipboardForSmartReply())
+            },
+            onGenerateClick = { intent ->
+                appliedNotice = null
+                viewModel.keyboardController.generateSmartReplies(emailIntent = intent)
+            },
+            onClearClick = {
+                appliedNotice = null
+                viewModel.keyboardController.clearSmartReply()
+            },
+            onSelectPreview = { viewModel.keyboardController.selectSmartReplyForPreview(it) },
+            onApplyReply = { reply ->
+                val ok = viewModel.keyboardController.applySmartReplyText(reply)
+                appliedNotice = if (ok) {
+                    "Applied reply to Studio Sandbox."
+                } else {
+                    "Could not apply reply to the active field."
+                }
+            }
+        )
+    }
+
+    if (appliedNotice != null) {
+        Surface(
+            color = MaterialTheme.colorScheme.primaryContainer,
+            shape = RoundedCornerShape(10.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("studio_sr_applied_notice")
+        ) {
+            Text(
+                text = appliedNotice.orEmpty(),
+                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                style = MaterialTheme.typography.labelMedium,
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+            )
+        }
+    }
+
+    if (prefs.universalVoiceEnabled) {
+        Card(
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.4f)),
+            shape = RoundedCornerShape(18.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text("Universal Voice Modes", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                    Text(
+                        "Movie, Drama, Video, Meeting, Conversation & Live Translation",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Button(
+                    onClick = { showUniversalVoice = true },
+                    modifier = Modifier.testTag("ai_lab_tab0_open_uv_btn")
+                ) {
+                    Icon(Icons.Default.Mic, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Open")
+                }
+            }
+        }
+    }
+
+    if (showUniversalVoice) {
+        UniversalVoiceHomeDialog(
+            viewModel = viewModel,
+            onDismiss = { showUniversalVoice = false },
+            onOpenCameraOcrTab = {
+                showUniversalVoice = false
+                onOpenCameraOcr()
+            }
+        )
+    }
 
     Card(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -235,6 +380,7 @@ private fun WriterAndVerifySection(
 @Composable
 private fun TranslateAndLanguagesSection(
     viewModel: LipiStudioViewModel,
+    prefs: com.example.data.local.KeyboardPreferences,
     downloadedPacks: Set<String>,
     aiState: AiLabState,
     onOpenCameraOcr: () -> Unit
@@ -255,77 +401,88 @@ private fun TranslateAndLanguagesSection(
     ) {
         Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Text("Bangla ↔ English ↔ Banglish & 210+ Languages", style = MaterialTheme.typography.titleMedium)
-            Surface(color = MaterialTheme.colorScheme.secondaryContainer, shape = RoundedCornerShape(8.dp)) {
+            if (!prefs.translationEnabled) {
                 Text(
-                    text = "Detected: ${detected.primaryLanguage} (mixed=${detected.isMixedLanguage})",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSecondaryContainer,
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                    "Translation is turned OFF in Settings → Feature Controls.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.testTag("translate_disabled_notice")
                 )
-            }
-            OutlinedTextField(
-                value = input,
-                onValueChange = { input = it },
-                label = { Text("Mixed-language or source text") },
-                minLines = 2,
-                modifier = Modifier.fillMaxWidth()
-            )
-            Surface(color = MaterialTheme.colorScheme.surfaceVariant, shape = RoundedCornerShape(12.dp)) {
-                Column(modifier = Modifier.padding(10.dp)) {
-                    Text("Instant Offline Banglish Smart Transliteration:", style = MaterialTheme.typography.labelMedium)
-                    Spacer(Modifier.height(4.dp))
-                    Text(offlineBangla, style = MaterialTheme.typography.bodyLarge)
-                }
-            }
-            Row(
-                modifier = Modifier.horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                listOf("Bangla", "English", "Banglish", "Hindi", "Arabic", "Spanish", "French", "Japanese").forEach { lang ->
-                    FilterChip(
-                        selected = targetLang == lang,
-                        onClick = { targetLang = lang },
-                        label = { Text(lang) },
-                        modifier = Modifier.testTag("target_lang_$lang")
+            } else {
+                Surface(color = MaterialTheme.colorScheme.secondaryContainer, shape = RoundedCornerShape(8.dp)) {
+                    Text(
+                        text = "Detected: ${detected.primaryLanguage} (mixed=${detected.isMixedLanguage})",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
                     )
                 }
-            }
-            Button(
-                onClick = { viewModel.runTranslation(input, targetLang) },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .testTag("translate_execute_btn")
-            ) {
-                Icon(Icons.Default.Translate, contentDescription = null, modifier = Modifier.size(18.dp))
-                Spacer(Modifier.width(8.dp))
-                Text("Translate to $targetLang")
+                OutlinedTextField(
+                    value = input,
+                    onValueChange = { input = it },
+                    label = { Text("Mixed-language or source text") },
+                    minLines = 2,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Surface(color = MaterialTheme.colorScheme.surfaceVariant, shape = RoundedCornerShape(12.dp)) {
+                    Column(modifier = Modifier.padding(10.dp)) {
+                        Text("Instant Offline Banglish Smart Transliteration:", style = MaterialTheme.typography.labelMedium)
+                        Spacer(Modifier.height(4.dp))
+                        Text(offlineBangla, style = MaterialTheme.typography.bodyLarge)
+                    }
+                }
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    listOf("Bangla", "English", "Banglish", "Hindi", "Arabic", "Spanish", "French", "Japanese").forEach { lang ->
+                        FilterChip(
+                            selected = targetLang == lang,
+                            onClick = { targetLang = lang },
+                            label = { Text(lang) },
+                            modifier = Modifier.testTag("target_lang_$lang")
+                        )
+                    }
+                }
+                Button(
+                    onClick = { viewModel.runTranslation(input, targetLang) },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("translate_execute_btn")
+                ) {
+                    Icon(Icons.Default.Translate, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("Translate to $targetLang")
+                }
             }
         }
     }
 
     AiStateResultCard(aiState)
 
-    Card(
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)),
-        shape = RoundedCornerShape(18.dp),
-        modifier = Modifier.fillMaxWidth()
-    ) {
-        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text("🌍 Sayan Universal Voice", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-            Text(
-                "Real-time multilingual voice translation, two-way interpreter, movie subtitles & meeting summaries with strict privacy controls.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-            Button(
-                onClick = { showUniversalVoice = true },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .testTag("ai_lab_open_uv_btn")
-            ) {
-                Icon(Icons.Default.Mic, contentDescription = null, modifier = Modifier.size(16.dp))
-                Spacer(Modifier.width(8.dp))
-                Text("Open Universal Voice")
+    if (prefs.universalVoiceEnabled) {
+        Card(
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)),
+            shape = RoundedCornerShape(18.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("🌍 Sayan Universal Voice", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                Text(
+                    "Real-time multilingual voice translation, two-way interpreter, movie subtitles & meeting summaries with strict privacy controls.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Button(
+                    onClick = { showUniversalVoice = true },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("ai_lab_open_uv_btn")
+                ) {
+                    Icon(Icons.Default.Mic, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("Open Universal Voice")
+                }
             }
         }
     }
@@ -377,11 +534,11 @@ private fun TranslateAndLanguagesSection(
                             leadingIcon = {
                                 Icon(
                                     if (isDownloaded) Icons.Default.CloudDone else Icons.Default.CloudDownload,
-                                    contentDescription = "Toggle offline pack",
+                                    contentDescription = "Mark preferred offline language",
                                     modifier = Modifier.size(15.dp)
                                 )
                             },
-                            label = { Text(if (isDownloaded) "Offline" else "Pack") }
+                            label = { Text(if (isDownloaded) "Marked" else "Mark") }
                         )
                     } else {
                         Surface(
@@ -406,16 +563,73 @@ private fun TranslateAndLanguagesSection(
 private fun VisionOcrPdfSection(
     context: android.content.Context,
     viewModel: LipiStudioViewModel,
+    cameraOcrEnabled: Boolean,
     selectedBitmap: android.graphics.Bitmap?,
     docSummary: String?,
     multimodalState: AiLabState
 ) {
+    if (!cameraOcrEnabled) {
+        Card(
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+            shape = RoundedCornerShape(18.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("camera_ocr_disabled_card")
+        ) {
+            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("Camera & OCR is turned OFF", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                Text(
+                    "Enable Camera / OCR in Settings → Feature Controls to scan photos or PDFs.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+        return
+    }
     var question by remember { mutableStateOf("Summarize key points and extract text.") }
+    var editableOcrText by remember { mutableStateOf("") }
+    var insertNotice by remember { mutableStateOf<String?>(null) }
+    var cameraError by remember { mutableStateOf<String?>(null) }
+    var pendingCaptureUriString by rememberSaveable { mutableStateOf<String?>(null) }
+    var pendingCapturePath by rememberSaveable { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(multimodalState) {
+        if (multimodalState is AiLabState.Success) {
+            editableOcrText = multimodalState.text
+            insertNotice = null
+        }
+    }
+
+    val cameraLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.TakePicture()
+    ) { success ->
+        val uri = pendingCaptureUriString?.let { runCatching { Uri.parse(it) }.getOrNull() }
+        val tempFile = pendingCapturePath?.let { File(it) }
+        pendingCaptureUriString = null
+        pendingCapturePath = null
+        try {
+            if (success && uri != null) {
+                val bmp = DocumentMediaLoader.loadBitmapFromUri(context, uri, maxDim = 1600)
+                if (bmp != null) {
+                    cameraError = null
+                    viewModel.setCapturedImageBitmap(bmp)
+                } else {
+                    cameraError = "OCR_FAILED: Captured image could not be decoded. Try Gallery or retake."
+                }
+            }
+        } finally {
+            runCatching { tempFile?.delete() }
+        }
+    }
 
     val photoPickerLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.PickVisualMedia()
     ) { uri ->
-        if (uri != null) viewModel.onPickImage(uri)
+        if (uri != null) {
+            cameraError = null
+            viewModel.onPickImage(uri)
+        }
     }
 
     val docPickerLauncher = rememberLauncherForActivityResult(
@@ -434,6 +648,37 @@ private fun VisionOcrPdfSection(
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedButton(
                     onClick = {
+                        try {
+                            val dir = File(context.cacheDir, "ocr_captures").apply { mkdirs() }
+                            pendingCapturePath?.let { runCatching { File(it).delete() } }
+                            val file = File(dir, "capture_${System.currentTimeMillis()}.jpg")
+                            val uri = FileProvider.getUriForFile(
+                                context,
+                                "${context.packageName}.fileprovider",
+                                file
+                            )
+                            pendingCapturePath = file.absolutePath
+                            pendingCaptureUriString = uri.toString()
+                            cameraError = null
+                            cameraLauncher.launch(uri)
+                        } catch (_: ActivityNotFoundException) {
+                            cameraError = "No camera app found on this device. Use Gallery instead."
+                        } catch (e: SecurityException) {
+                            cameraError = "Camera permission blocked: ${e.localizedMessage ?: "denied"}"
+                        } catch (e: Exception) {
+                            cameraError = "Unable to open camera: ${e.localizedMessage ?: "unknown error"}"
+                        }
+                    },
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("camera_capture_btn")
+                ) {
+                    Icon(Icons.Default.CameraAlt, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Camera")
+                }
+                OutlinedButton(
+                    onClick = {
                         photoPickerLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
                     },
                     modifier = Modifier
@@ -441,8 +686,8 @@ private fun VisionOcrPdfSection(
                         .testTag("pick_image_btn")
                 ) {
                     Icon(Icons.Default.Image, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("Pick Image/Screenshot")
+                    Spacer(Modifier.width(4.dp))
+                    Text("Gallery")
                 }
                 OutlinedButton(
                     onClick = {
@@ -453,9 +698,18 @@ private fun VisionOcrPdfSection(
                         .testTag("pick_pdf_btn")
                 ) {
                     Icon(Icons.Default.Description, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("Pick PDF / Doc")
+                    Spacer(Modifier.width(4.dp))
+                    Text("PDF / Doc")
                 }
+            }
+
+            cameraError?.let { err ->
+                Text(
+                    err,
+                    color = MaterialTheme.colorScheme.error,
+                    style = MaterialTheme.typography.labelMedium,
+                    modifier = Modifier.testTag("camera_error_text")
+                )
             }
 
             if (selectedBitmap != null) {
@@ -499,6 +753,43 @@ private fun VisionOcrPdfSection(
     }
 
     AiStateResultCard(multimodalState)
+
+    if (editableOcrText.isNotBlank()) {
+        Card(
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+            shape = RoundedCornerShape(16.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("ocr_editable_card")
+        ) {
+            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Edit Extracted Text & Insert", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                OutlinedTextField(
+                    value = editableOcrText,
+                    onValueChange = { editableOcrText = it },
+                    minLines = 2,
+                    maxLines = 6,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("ocr_editable_input")
+                )
+                Button(
+                    onClick = {
+                        viewModel.keyboardController.commitTextDirect(editableOcrText)
+                        insertNotice = "Inserted OCR text into Studio Sandbox."
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("ocr_insert_sandbox_btn")
+                ) {
+                    Text("Insert to Studio Sandbox")
+                }
+                insertNotice?.let {
+                    Text(it, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+                }
+            }
+        }
+    }
 }
 
 @Composable
@@ -513,12 +804,21 @@ private fun StickersAndVoiceSection(
     var ttsInput by remember { mutableStateOf("আসসালামু আলাইকুম, Sayan Keyboard is ready!") }
     var voicePermError by remember { mutableStateOf<String?>(null) }
 
+    val prefs by viewModel.preferences.collectAsStateWithLifecycle()
+    val kbState by viewModel.keyboardUiState.collectAsStateWithLifecycle()
+    val isTtsSpeaking by viewModel.speechTts.isTtsSpeaking.collectAsStateWithLifecycle()
+    val isMicActive by viewModel.speechTts.isMicActive.collectAsStateWithLifecycle()
+
     val micLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
         if (granted) {
             voicePermError = null
-            viewModel.speechTts.startListening("en-US")
+            viewModel.speechTts.startListening(
+                languageTag = prefs.resolveVoiceLocale(kbState.activeLayout),
+                silenceTimeoutMs = prefs.voiceSilenceTimeoutSec * 1000L,
+                autoStopEnabled = prefs.voiceAutoStopEnabled
+            )
         } else {
             voicePermError = "Microphone permission is needed for live speech-to-text."
         }
@@ -536,17 +836,22 @@ private fun StickersAndVoiceSection(
                 Button(
                     onClick = {
                         val granted = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
-                        if (granted) viewModel.speechTts.startListening("en-US")
-                        else micLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                        if (granted) {
+                            viewModel.speechTts.startListening(
+                                languageTag = prefs.resolveVoiceLocale(kbState.activeLayout),
+                                silenceTimeoutMs = prefs.voiceSilenceTimeoutSec * 1000L,
+                                autoStopEnabled = prefs.voiceAutoStopEnabled
+                            )
+                        } else {
+                            micLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                        }
                     },
-                    enabled = voiceState !is VoiceUiState.Listening &&
-                        voiceState !is VoiceUiState.PartialResult &&
-                        voiceState !is VoiceUiState.Processing,
+                    enabled = prefs.voiceEnabled && !isMicActive && voiceState !is VoiceUiState.Processing,
                     modifier = Modifier.weight(1f)
                 ) {
                     Icon(Icons.Default.Mic, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text("Start Voice")
+                    Text(if (!prefs.voiceEnabled) "Voice Off" else if (isMicActive) "Listening..." else "Speak Now")
                 }
                 OutlinedButton(
                     onClick = { viewModel.speechTts.stopListening() },
@@ -562,12 +867,13 @@ private fun StickersAndVoiceSection(
             }
             Text(
                 text = when (voiceState) {
-                    is VoiceUiState.Idle -> "Voice status: Ready"
-                    is VoiceUiState.Listening -> "Listening..."
-                    is VoiceUiState.Processing -> "Processing speech..."
-                    is VoiceUiState.PartialResult -> "Live stream: ${voiceState.text}"
+                    is VoiceUiState.Idle -> com.example.core.multimodal.voiceStatusLabel(voiceState, isTtsSpeaking)
+                    is VoiceUiState.Starting -> "Starting mic..."
+                    is VoiceUiState.Listening -> if (isMicActive) "Listening..." else "Starting mic..."
+                    is VoiceUiState.Processing -> "Processing..."
+                    is VoiceUiState.PartialResult -> if (isMicActive) "Listening... ${voiceState.text}" else "Processing..."
                     is VoiceUiState.FinalResult -> "Recognized: ${voiceState.text}"
-                    is VoiceUiState.Error -> "Voice error: ${voiceState.message}"
+                    is VoiceUiState.Error -> voiceState.message
                 },
                 style = MaterialTheme.typography.labelMedium
             )
@@ -579,15 +885,23 @@ private fun StickersAndVoiceSection(
                 modifier = Modifier.fillMaxWidth()
             )
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(onClick = { viewModel.speechTts.speak(ttsInput, "en-US") }, modifier = Modifier.weight(1f)) {
+                Button(
+                    onClick = { viewModel.speechTts.speak(ttsInput, "en-US") },
+                    enabled = prefs.ttsEnabled,
+                    modifier = Modifier.weight(1f)
+                ) {
                     Icon(Icons.AutoMirrored.Filled.VolumeUp, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text("Speak EN")
+                    Text(if (prefs.ttsEnabled) "Speak EN" else "TTS Off")
                 }
-                Button(onClick = { viewModel.speechTts.speak(ttsInput, "bn-BD") }, modifier = Modifier.weight(1f)) {
+                Button(
+                    onClick = { viewModel.speechTts.speak(ttsInput, "bn-BD") },
+                    enabled = prefs.ttsEnabled,
+                    modifier = Modifier.weight(1f)
+                ) {
                     Icon(Icons.AutoMirrored.Filled.VolumeUp, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text("Speak BN")
+                    Text(if (prefs.ttsEnabled) "Speak BN" else "TTS Off")
                 }
             }
         }
@@ -599,7 +913,7 @@ private fun StickersAndVoiceSection(
         modifier = Modifier.fillMaxWidth()
     ) {
         Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Text("AI Sticker & Image Generation (Nano Banana 2.1)", style = MaterialTheme.typography.titleMedium)
+            Text("AI Sticker & Image Generation", style = MaterialTheme.typography.titleMedium)
             OutlinedTextField(
                 value = stickerPrompt,
                 onValueChange = { stickerPrompt = it },
@@ -629,7 +943,7 @@ private fun StickersAndVoiceSection(
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         CircularProgressIndicator(modifier = Modifier.size(22.dp))
                         Spacer(Modifier.width(10.dp))
-                        Text("Synthesizing image with Nano Banana 2.1 (30-60s)...")
+                        Text("Generating image with AI (30-60s)...")
                     }
                 }
                 is ImageGenUiState.Success -> {

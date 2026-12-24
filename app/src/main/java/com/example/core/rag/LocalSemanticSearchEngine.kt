@@ -30,12 +30,16 @@ object LocalSemanticSearchEngine {
 
         return notes.mapNotNull { note ->
             val plainBody = KeystoreCryptoEngine.decrypt(note.encryptedBody)
-            if (plainBody.isBlank() || plainBody == "[Encrypted payload unavailable]") return@mapNotNull null
+            if (plainBody.isBlank() || plainBody == KeystoreCryptoEngine.UNAVAILABLE_PLACEHOLDER) return@mapNotNull null
             val combined = "${note.title} ${note.tagsCsv} $plainBody"
             val docVec = buildCharTrigramVector(combined)
             val cosine = cosineSimilarity(queryVec, docVec)
             val docTokens = tokenizeWords(combined)
-            val lexicalHits = queryTokens.count { qt -> docTokens.any { it.contains(qt) || qt.contains(it) } }
+            val lexicalHits = queryTokens.count { qt ->
+                docTokens.any { dt ->
+                    dt == qt || (qt.length >= 4 && dt.startsWith(qt)) || (dt.length >= 4 && qt.startsWith(dt))
+                }
+            }
             val lexicalBoost = if (queryTokens.isNotEmpty()) lexicalHits.toFloat() / queryTokens.size else 0f
             val finalScore = cosine * 0.55f + lexicalBoost * 0.45f
             if (finalScore > 0.08f) {
@@ -67,7 +71,10 @@ object LocalSemanticSearchEngine {
         val direct = approved.mapNotNull { fact ->
             val tripleText = "${fact.category} ${fact.subject} ${fact.predicate} ${fact.objectValue}"
             val sim = cosineSimilarity(queryVec, buildCharTrigramVector(tripleText))
-            val tokenMatch = queryTokens.any { tripleText.lowercase().contains(it) }
+            val tripleTokens = tokenizeWords(tripleText)
+            val tokenMatch = queryTokens.any { qt ->
+                tripleTokens.any { dt -> dt == qt || (qt.length >= 4 && dt.startsWith(qt)) }
+            }
             val score = sim + if (tokenMatch) 0.35f else 0f
             if (score > 0.14f) fact to score else null
         }.sortedByDescending { it.second }.map { it.first }
@@ -105,12 +112,23 @@ object LocalSemanticSearchEngine {
                 val parts = clean.split(Regex("(?i)\\s+lives in\\s+"), limit = 2)
                 Triple(parts[0].trim(), "lives_in", parts.getOrElse(1) { "" }.trim())
             }
-            ":" in clean -> {
-                val parts = clean.split(":", limit = 2)
-                Triple("User", parts[0].trim(), parts.getOrElse(1) { "" }.trim())
+            isKeyValueTriple(clean) -> {
+                val idx = clean.indexOf(':')
+                Triple("User", clean.substring(0, idx).trim(), clean.substring(idx + 1).trim())
             }
             else -> Triple("User", category.lowercase(), clean)
         }
+    }
+
+    private fun isKeyValueTriple(text: String): Boolean {
+        val idx = text.indexOf(':')
+        if (idx <= 0 || idx >= text.lastIndex) return false
+        val after = text[idx + 1]
+        val before = text[idx - 1]
+        // Do not split URLs (http://, https://) or times (10:30)
+        if (after == '/' || (before.isDigit() && after.isDigit())) return false
+        val keyPart = text.substring(0, idx).trim()
+        return keyPart.isNotEmpty() && !keyPart.contains("http", ignoreCase = true)
     }
 
     private fun tokenizeWords(text: String): List<String> =

@@ -33,6 +33,8 @@ import org.json.JSONObject
 private const val TAG = "GeminiAiService"
 private const val PRIMARY_TIMEOUT_MS = 25_000L
 private const val FALLBACK_TIMEOUT_MS = 35_000L
+private const val SMART_REPLY_PRIMARY_TIMEOUT_MS = 12_000L
+private const val DICTATION_REFINE_TIMEOUT_MS = 4_500L
 private const val IMAGE_TIMEOUT_MS = 60_000L
 
 private val TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:429|503|504)\\b")
@@ -69,6 +71,8 @@ data class IntentAndVerificationResult(
     val verificationNotes: String,
     val improvedDraft: String
 )
+
+class PrivacyBlockedAiException(message: String) : IllegalStateException(message)
 
 class GeminiAiService(private val context: Context) {
 
@@ -116,10 +120,39 @@ class GeminiAiService(private val context: Context) {
         )
     }
 
-    private val fallbackStructuredModel by lazy {
+    private val smartReplySchema = Schema.obj(
+        properties = mapOf(
+            "detectedLanguage" to Schema.string(description = "Detected language of incoming message: Bangla, English, Banglish, or Mixed"),
+            "messageIntent" to Schema.string(description = "Brief intent such as Question, Request, Invitation, Email Follow-up, Greeting, Confirmation"),
+            "senderAsk" to Schema.string(description = "Short 1-line summary of what the sender is asking or saying"),
+            "recommendedTone" to Schema.string(description = "Recommended reply tone: Formal, Professional, Friendly, Casual, Brief"),
+            "replies" to Schema.array(
+                items = Schema.obj(
+                    properties = mapOf(
+                        "label" to Schema.string(description = "Short label like Reply 1, Reply 2, Reply 3"),
+                        "tone" to Schema.string(description = "Tone label like Professional, Friendly, Short"),
+                        "language" to Schema.string(description = "Language used for this reply"),
+                        "text" to Schema.string(description = "Actual natural reply text ready to insert and send")
+                    )
+                ),
+                description = "Exactly 3 distinct contextual reply options"
+            )
+        )
+    )
+
+    private fun smartReplyConfig(level: ThinkingLevel) = generationConfig {
+        responseMimeType = "application/json"
+        responseSchema = smartReplySchema
+        maxOutputTokens = 4096
+        thinkingConfig = thinkingConfig {
+            thinkingLevel = level
+        }
+    }
+
+    private val primarySmartReplyModel by lazy {
         Firebase.ai.generativeModel(
             modelName = "gemini-3.5-flash-lite",
-            generationConfig = structuredConfig(ThinkingLevel.MINIMAL)
+            generationConfig = smartReplyConfig(ThinkingLevel.MINIMAL)
         )
     }
 
@@ -130,6 +163,85 @@ class GeminiAiService(private val context: Context) {
                 responseModalities = listOf(ResponseModality.IMAGE)
             }
         )
+    }
+
+    val aiRouter: SayanAiRouter by lazy {
+        SayanAiRouter(
+            providers = SayanAiProviderRegistry.buildDefaultPool(
+                hydrogenModelSupplier = { hydrogenModel },
+                flashLiteModelSupplier = { flashLiteModel },
+                structuredHydrogenSupplier = { primaryStructuredModel },
+                smartReplyFlashLiteSupplier = { primarySmartReplyModel }
+            ),
+            isNetworkOnline = { isNetworkOnline() },
+            policy = FallbackPolicy(
+                maxProvidersPerRequest = 5,
+                perProviderTimeoutMs = PRIMARY_TIMEOUT_MS,
+                globalDeadlineMs = PRIMARY_TIMEOUT_MS + FALLBACK_TIMEOUT_MS
+            )
+        )
+    }
+
+    fun getProviderPoolReport(): List<ProviderPoolEntry> = aiRouter.getPoolReport()
+
+    @Volatile
+    private var imageLaneVerified: Boolean = false
+
+    fun getImageLaneStatus(): ProviderPoolEntry = ProviderPoolEntry(
+        id = "gemini-nano-banana-image",
+        displayName = "Google Gemini Nano Banana 2.1 (Image Lane)",
+        modelId = "gemini-nano-banana-2.1",
+        priority = 70,
+        configured = true,
+        liveVerified = imageLaneVerified,
+        status = if (imageLaneVerified) ProviderStatus.ACTIVE else ProviderStatus.LIVE_NOT_TESTED,
+        capabilities = setOf(SayanAiCapability.IMAGE_GEN),
+        circuitState = CircuitState.CLOSED,
+        avgLatencyMs = 0L,
+        remainingCooldownMs = 0L
+    )
+
+    val providerHealthFlow get() = aiRouter.healthState
+
+    suspend fun probeProviderPool(guard: PrivacyGuardConfig): Result<SayanAiResponse> {
+        val (safeText, blockMsg) = checkPrivacyAndNetwork("AI Pool Health Check", "health-check", guard)
+        if (blockMsg != null || safeText == null) {
+            return Result.failure(PrivacyBlockedAiException(blockMsg ?: "Blocked by privacy policy."))
+        }
+        return aiRouter.execute(
+            SayanAiRequest(
+                requestId = "probe-${System.nanoTime()}",
+                actionName = "AI Pool Health Check",
+                taskKind = AiTaskKind.QUICK_GRAMMAR_FIX,
+                requiredCapabilities = setOf(SayanAiCapability.TEXT),
+                prompt = "Respond with exactly one word: OK",
+                userContentToInspect = "health-check",
+                guard = guard,
+                timeoutOverrideMs = 10_000L
+            )
+        )
+    }
+
+    private fun requiredCapabilitiesFor(taskKind: AiTaskKind, imagesPresent: Boolean = false): Set<SayanAiCapability> {
+        val base = when (taskKind) {
+            AiTaskKind.TRANSLATION -> setOf(SayanAiCapability.TRANSLATION)
+            AiTaskKind.REPLY_AND_INTENT -> setOf(SayanAiCapability.SMART_REPLY, SayanAiCapability.STRUCTURED_OUTPUT)
+            AiTaskKind.MULTIMODAL_VISION_OCR,
+            AiTaskKind.DOCUMENT_PDF_QA -> setOf(SayanAiCapability.VISION_OCR)
+            AiTaskKind.FACT_VERIFICATION,
+            AiTaskKind.AGENT_WORKFLOW,
+            AiTaskKind.RAG_SYNTHESIS -> setOf(SayanAiCapability.REASONING, SayanAiCapability.TEXT)
+            AiTaskKind.IMAGE_GENERATION -> setOf(SayanAiCapability.IMAGE_GEN)
+            else -> setOf(SayanAiCapability.TEXT)
+        }
+        return if (imagesPresent) base + SayanAiCapability.VISION_OCR else base
+    }
+
+    private fun routeForProvider(providerId: String, fallbackRoute: ModelRoute): ModelRoute = when (providerId) {
+        "gemini-hydrogen" -> ModelRoute.GEMINI_HYDROGEN
+        "gemini-flash-lite" -> ModelRoute.GEMINI_FLASH_LITE
+        "on-device-local" -> ModelRoute.ON_DEVICE_FAST
+        else -> fallbackRoute
     }
 
     fun isNetworkOnline(): Boolean {
@@ -164,19 +276,19 @@ class GeminiAiService(private val context: Context) {
         val lower = raw.lowercase()
         return when {
             e is TimeoutCancellationException || e is RequestTimeoutException || "timeout" in lower || "deadline exceeded" in lower ->
-                "AI request timed out. Please try again."
+                "TIMEOUT_ERROR: AI request timed out. Please try again."
             e is QuotaExceededException || Regex("\\b429\\b").containsMatchIn(lower) || "quota" in lower || "rate limit" in lower ->
-                "Gemini rate limit reached (429). Please retry shortly or use offline tools."
+                "GEMINI_429_QUOTA: AI provider rate limit reached (429). Failing over when backups are available; retry shortly or use offline tools."
             "app check" in lower || "appcheck" in lower || "attestation" in lower || Regex("\\b403\\b").containsMatchIn(lower) ->
-                "AI blocked by Firebase App Check (403). Sideloaded debug builds must register their App Check debug token in Firebase Console or use an authorized release build."
+                "GEMINI_403_APPCHECK: AI blocked by Firebase App Check (403). Sideloaded debug builds must register their App Check debug token in Firebase Console or use an authorized release build."
             Regex("\\b401\\b").containsMatchIn(lower) || "unauthenticated" in lower || "api key" in lower ->
-                "AI authentication failed (401). Verify Firebase AI Logic configuration."
+                "GEMINI_401_AUTH: AI authentication failed (401). Verify provider credentials or Firebase AI Logic configuration."
             Regex("\\b404\\b").containsMatchIn(lower) || "not found" in lower || "model" in lower && "unavailable" in lower ->
-                "Selected Gemini model is currently unavailable (404). Please try again later."
+                "GEMINI_404_MODEL: Selected AI model is currently unavailable (404). Please try again later."
             "unknownhost" in lower || "unable to resolve host" in lower || "network" in lower || "failed to connect" in lower ->
-                "Network connection failed while reaching Gemini AI. Check your internet connection."
+                "NETWORK_ERROR: Network connection failed while reaching AI provider. Check your internet connection."
             raw.isNotBlank() -> raw
-            else -> "AI generation failed. Please try again."
+            else -> "AI_ERROR: AI generation failed. Please try again."
         }
     }
 
@@ -200,17 +312,6 @@ class GeminiAiService(private val context: Context) {
         return withTimeout(FALLBACK_TIMEOUT_MS) { fallback() }
     }
 
-    private suspend fun <T> runWithFallback(
-        primary: GenerativeModel,
-        primaryRoute: ModelRoute,
-        fallback: GenerativeModel,
-        fallbackRoute: ModelRoute,
-        block: suspend (GenerativeModel, ModelRoute) -> T
-    ): T = executeFailoverForTest(
-        primary = { block(primary, primaryRoute) },
-        fallback = { block(fallback, fallbackRoute) }
-    )
-
     private fun checkPrivacyAndNetwork(
         action: String,
         rawUserInput: String,
@@ -222,11 +323,11 @@ class GeminiAiService(private val context: Context) {
         }
         if (!guard.allowCloudAi) {
             PrivacyAuditLog.record(action, AuditRoute.BLOCKED_CLOUD_DISABLED, "User disabled cloud processing")
-            return null to "Cloud AI is turned off in Privacy Controls. Enable Cloud AI to use Gemini."
+            return null to "Cloud AI is turned off in Privacy Controls. Enable Cloud AI to use AI providers."
         }
         if (!isNetworkOnline()) {
             PrivacyAuditLog.record(action, AuditRoute.ON_DEVICE_ONLY, "Offline mode — no network")
-            return null to "Device is offline. Switch to on-device tools or reconnect for Gemini AI."
+            return null to "NETWORK_ERROR: Device is offline. Reconnect to use cloud AI."
         }
         val assessment = SensitiveDataDetector.inspect(rawUserInput)
         if (guard.autoBlockSensitiveData && assessment.shouldBlockCloudUpload) {
@@ -258,14 +359,6 @@ class GeminiAiService(private val context: Context) {
             return@flow
         }
 
-        val routing = AiModelRouter.route(taskKind, true, guard.allowCloudAi, guard.incognitoMode)
-        val useFlashLitePrimary = routing.route == ModelRoute.GEMINI_FLASH_LITE
-        val primary = if (useFlashLitePrimary) flashLiteModel else hydrogenModel
-        val primaryRoute = if (useFlashLitePrimary) ModelRoute.GEMINI_FLASH_LITE else ModelRoute.GEMINI_HYDROGEN
-        val fallback = if (useFlashLitePrimary) hydrogenModel else flashLiteModel
-        val fallbackRoute = if (useFlashLitePrimary) ModelRoute.GEMINI_HYDROGEN else ModelRoute.GEMINI_FLASH_LITE
-
-        // Ensure PII masked in safeContent is actually applied inside the outbound prompt
         val safePrompt = if (safeContent != userContentToInspect && userContentToInspect.isNotEmpty() && prompt.contains(userContentToInspect)) {
             prompt.replace(userContentToInspect, safeContent)
         } else if (guard.autoBlockSensitiveData) {
@@ -274,33 +367,36 @@ class GeminiAiService(private val context: Context) {
             prompt
         }
 
-        PrivacyAuditLog.record(actionName, AuditRoute.CLOUD_GEMINI_APPROVED, "Routed via ${primaryRoute.modelId}")
-
+        val routing = AiModelRouter.route(taskKind, true, guard.allowCloudAi, guard.incognitoMode)
+        val defaultRoute = routing.route
+        val request = SayanAiRequest(
+            requestId = "txt-${System.nanoTime()}",
+            actionName = actionName,
+            taskKind = taskKind,
+            requiredCapabilities = requiredCapabilitiesFor(taskKind),
+            prompt = safePrompt,
+            userContentToInspect = safeContent,
+            guard = guard
+        )
         try {
-            val result = runWithFallback(primary, primaryRoute, fallback, fallbackRoute) { model, activeRoute ->
-                val sb = StringBuilder()
-                model.generateContentStream(safePrompt).collect { chunk ->
-                    val delta = chunk.text
-                    if (!delta.isNullOrEmpty()) {
-                        sb.append(delta)
-                        emit(AiStreamEvent.Partial(sb.toString(), activeRoute))
+            val res = aiRouter.execute(request)
+            res.fold(
+                onSuccess = { resp ->
+                    val activeRoute = routeForProvider(resp.providerId, defaultRoute)
+                    emit(AiStreamEvent.Partial(resp.text, activeRoute))
+                    emit(AiStreamEvent.Completed(resp.text.trim(), activeRoute))
+                },
+                onFailure = { err ->
+                    val msg = err.message ?: formatUserFacingAiError(err)
+                    if (err is SayanAiException && err.kind == AiFailureKind.PERMISSION_DENIED) {
+                        emit(AiStreamEvent.Blocked(msg))
+                    } else {
+                        emit(AiStreamEvent.Error(formatUserFacingAiError(err)))
                     }
                 }
-                sb.toString() to activeRoute
-            }
-            if (result.first.isBlank()) {
-                emit(AiStreamEvent.Error("Gemini returned an empty response."))
-            } else {
-                emit(AiStreamEvent.Completed(result.first.trim(), result.second))
-            }
-        } catch (e: TimeoutCancellationException) {
-            Log.e(TAG, "$actionName timed out", e)
-            emit(AiStreamEvent.Error("AI request timed out. Please try again."))
+            )
         } catch (e: CancellationException) {
             throw e
-        } catch (e: QuotaExceededException) {
-            Log.e(TAG, "$actionName hit rate limit", e)
-            emit(AiStreamEvent.Error("Gemini rate limit reached (429). Please retry shortly or use offline tools."))
         } catch (e: Exception) {
             Log.e(TAG, "$actionName failed", e)
             emit(AiStreamEvent.Error(formatUserFacingAiError(e)))
@@ -324,7 +420,6 @@ class GeminiAiService(private val context: Context) {
             ragContext
         }
 
-        PrivacyAuditLog.record("Intent & Self-Verify", AuditRoute.CLOUD_GEMINI_APPROVED, "Structured JSON schema via gemini-4-hydrogen")
         val prompt = buildString {
             appendLine("Analyze the user's draft message, detect intent and optimal tone, perform self-verification for clarity/factual consistency, and provide an improved draft.")
             if (safeRagContext.isNotBlank()) {
@@ -336,19 +431,19 @@ class GeminiAiService(private val context: Context) {
         }
 
         return try {
-            val jsonStr = runWithFallback(
-                primary = primaryStructuredModel,
-                primaryRoute = ModelRoute.GEMINI_HYDROGEN,
-                fallback = fallbackStructuredModel,
-                fallbackRoute = ModelRoute.GEMINI_FLASH_LITE
-            ) { model, _ ->
-                val sb = StringBuilder()
-                model.generateContentStream(prompt).collect { chunk ->
-                    sb.append(chunk.text.orEmpty())
-                }
-                sb.toString()
-            }
-            val obj = JSONObject(jsonStr)
+            val response = aiRouter.execute(
+                SayanAiRequest(
+                    requestId = "verify-${System.nanoTime()}",
+                    actionName = "Intent & Self-Verify",
+                    taskKind = AiTaskKind.FACT_VERIFICATION,
+                    requiredCapabilities = setOf(SayanAiCapability.STRUCTURED_OUTPUT),
+                    prompt = prompt,
+                    userContentToInspect = safeDraft,
+                    expectedJsonMode = true,
+                    guard = guard
+                )
+            ).getOrThrow()
+            val obj = JSONObject(extractJsonObjectText(response.text))
             Result.success(
                 IntentAndVerificationResult(
                     detectedIntent = obj.optString("detectedIntent", "General"),
@@ -366,43 +461,178 @@ class GeminiAiService(private val context: Context) {
         }
     }
 
+    suspend fun generateSmartReplies(
+        incomingMessage: String,
+        isEmailContext: Boolean,
+        languageChoice: ReplyLanguageChoice,
+        styleChoice: ReplyStyleChoice,
+        emailIntent: EmailQuickIntent?,
+        guard: PrivacyGuardConfig,
+        keyboardLanguageHint: String = "",
+        threadContext: String = ""
+    ): Result<SmartReplyResponse> {
+        val actionLabel = if (isEmailContext) "Email Smart Reply" else "Smart Reply"
+        val combinedToInspect = if (threadContext.isBlank()) incomingMessage else "$threadContext\n$incomingMessage"
+        val (safeCombined, blockMsg) = checkPrivacyAndNetwork(actionLabel, combinedToInspect, guard)
+        if (blockMsg != null || safeCombined == null) {
+            return Result.failure(PrivacyBlockedAiException(blockMsg ?: "Blocked by privacy guard."))
+        }
+        val safeMessage = if (guard.autoBlockSensitiveData) SensitiveDataDetector.inspect(incomingMessage).maskedText else incomingMessage
+        val safeThread = if (threadContext.isNotBlank() && guard.autoBlockSensitiveData) {
+            SensitiveDataDetector.inspect(threadContext).maskedText
+        } else threadContext
+
+        val targetCode = when (languageChoice) {
+            ReplyLanguageChoice.AUTO -> ""
+            ReplyLanguageChoice.BANGLA -> "bn"
+            ReplyLanguageChoice.ENGLISH -> "en"
+            ReplyLanguageChoice.BANGLISH -> "bn-Latn"
+            ReplyLanguageChoice.HINDI -> "hi"
+            ReplyLanguageChoice.ARABIC -> "ar"
+        }
+
+        val prompt = SmartReplyContextDetector.buildPrompt(
+            incomingMessage = safeMessage,
+            isEmailContext = isEmailContext,
+            languageChoice = languageChoice,
+            styleChoice = styleChoice,
+            emailIntent = emailIntent,
+            keyboardLanguageHint = keyboardLanguageHint,
+            threadContext = safeThread
+        )
+        return try {
+            val reqCaps = buildSet {
+                add(SayanAiCapability.SMART_REPLY)
+                add(SayanAiCapability.STRUCTURED_OUTPUT)
+                if (isEmailContext) add(SayanAiCapability.EMAIL_REPLY)
+            }
+            val response = aiRouter.execute(
+                SayanAiRequest(
+                    requestId = "reply-${System.nanoTime()}",
+                    actionName = actionLabel,
+                    taskKind = AiTaskKind.REPLY_AND_INTENT,
+                    requiredCapabilities = reqCaps,
+                    prompt = prompt,
+                    userContentToInspect = safeCombined,
+                    expectedJsonMode = true,
+                    languageHint = keyboardLanguageHint,
+                    targetLanguageCode = targetCode,
+                    guard = guard,
+                    timeoutOverrideMs = SMART_REPLY_PRIMARY_TIMEOUT_MS
+                )
+            ).getOrThrow()
+            parseSmartReplyJson(extractJsonObjectText(response.text))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(TAG, "$actionLabel failed", e)
+            Result.failure(IllegalStateException(formatUserFacingAiError(e), e))
+        }
+    }
+
+    /**
+     * Reconstructs the speaker's single most likely intended utterance from real Android
+     * SpeechRecognizer N-best candidates while strictly preserving meaning.
+     * Uses gemini-3.5-flash-lite (MINIMAL thinking) with a tight timeout and returns null
+     * on privacy block, offline, timeout, or any error so callers fall back immediately to
+     * the real locally cleaned SpeechRecognizer transcript.
+     */
+    suspend fun refineDictationTranscript(
+        candidates: List<String>,
+        targetLanguageLabel: String,
+        targetScriptRule: String,
+        recentContextBeforeCursor: String,
+        guard: PrivacyGuardConfig
+    ): String? {
+        val uniqueCandidates = candidates.map { it.trim() }.filter { it.isNotEmpty() }.distinct().take(5)
+        if (uniqueCandidates.isEmpty()) return null
+        val joinedToInspect = uniqueCandidates.joinToString("\n")
+        val (safeJoined, blockMsg) = checkPrivacyAndNetwork("Voice Dictation Refine", joinedToInspect, guard)
+        if (blockMsg != null || safeJoined == null) return null
+
+        val safeContext = if (recentContextBeforeCursor.isNotBlank() && guard.autoBlockSensitiveData) {
+            val ctxAssess = SensitiveDataDetector.inspect(recentContextBeforeCursor.takeLast(120))
+            if (ctxAssess.shouldBlockCloudUpload) "" else ctxAssess.maskedText
+        } else {
+            recentContextBeforeCursor.takeLast(120)
+        }
+
+        val prompt = buildString {
+            appendLine("You clean real voice recognition transcripts for a mobile keyboard.")
+            appendLine("Select or reconstruct the single most likely text the speaker actually intended from the speech recognizer candidates below.")
+            appendLine("Rules:")
+            appendLine("- Target mode/language: $targetLanguageLabel ($targetScriptRule)")
+            appendLine("- Remove only pure hesitation fillers (um, uh, erm, ইয়ে), accidental false starts, or stuttered repeats.")
+            appendLine("- Preserve meaningful emphasis, names, numbers, mixed-language words, and the speaker's exact original meaning.")
+            appendLine("- Do NOT add new facts, do NOT answer questions, do NOT summarize, do NOT rewrite tone, and do NOT invent content.")
+            appendLine("- Output ONLY the final cleaned text to insert (no quotes, no explanation).")
+            if (safeContext.isNotBlank()) {
+                appendLine("Recent text before cursor (for context only, do not repeat it): $safeContext")
+            }
+            appendLine("Speech recognizer candidates (ranked best-first):")
+            safeJoined.lines().forEachIndexed { idx, line ->
+                appendLine("${idx + 1}. $line")
+            }
+        }
+
+        return try {
+            val response = aiRouter.execute(
+                SayanAiRequest(
+                    requestId = "dictate-${System.nanoTime()}",
+                    actionName = "Voice Dictation Refine",
+                    taskKind = AiTaskKind.QUICK_GRAMMAR_FIX,
+                    requiredCapabilities = setOf(SayanAiCapability.TEXT),
+                    prompt = prompt,
+                    userContentToInspect = safeJoined,
+                    guard = guard,
+                    timeoutOverrideMs = DICTATION_REFINE_TIMEOUT_MS
+                )
+            ).getOrNull()
+            response?.text?.trim()?.trim('"', '“', '”')?.takeIf { it.isNotBlank() }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "Dictation refine skipped; using raw STT transcript", e)
+            null
+        }
+    }
+
     suspend fun analyzeMultimodal(
         instruction: String,
         images: List<Bitmap>,
         extractedDocText: String,
         guard: PrivacyGuardConfig
     ): Result<String> {
-        val textToInspect = if (extractedDocText.isBlank() || instruction.contains(extractedDocText.take(80))) {
+        val textToInspect = if (extractedDocText.isBlank()) {
             instruction
         } else {
             "$instruction\n$extractedDocText"
         }
-        val (safeInstruction, blockMsg) = checkPrivacyAndNetwork("Multimodal Vision/Doc", textToInspect, guard)
-        if (blockMsg != null || safeInstruction == null) {
+        val (safeInspected, blockMsg) = checkPrivacyAndNetwork("Multimodal Vision/Doc", textToInspect, guard)
+        if (blockMsg != null || safeInspected == null) {
             return Result.failure(IllegalStateException(blockMsg ?: "Blocked by privacy guard"))
         }
-
-        PrivacyAuditLog.record("Multimodal Vision/Doc", AuditRoute.CLOUD_GEMINI_APPROVED, "Multimodal call (${images.size} images)")
+        val safeInstruction = if (guard.autoBlockSensitiveData) {
+            SensitiveDataDetector.inspect(instruction).maskedText
+        } else {
+            instruction
+        }
 
         return try {
-            val promptContent = content {
-                text(safeInstruction)
-                images.take(4).forEach { bmp -> image(bmp) }
-            }
-            val text = runWithFallback(
-                primary = hydrogenModel,
-                primaryRoute = ModelRoute.GEMINI_HYDROGEN,
-                fallback = flashLiteModel,
-                fallbackRoute = ModelRoute.GEMINI_FLASH_LITE
-            ) { model, _ ->
-                val sb = StringBuilder()
-                model.generateContentStream(promptContent).collect { chunk ->
-                    sb.append(chunk.text.orEmpty())
-                }
-                sb.toString()
-            }
-            if (text.isBlank()) Result.failure(IllegalStateException("Empty multimodal response"))
-            else Result.success(text.trim())
+            val response = aiRouter.execute(
+                SayanAiRequest(
+                    requestId = "mm-${System.nanoTime()}",
+                    actionName = "Multimodal Vision/Doc",
+                    taskKind = AiTaskKind.MULTIMODAL_VISION_OCR,
+                    requiredCapabilities = setOf(SayanAiCapability.VISION_OCR),
+                    prompt = safeInstruction,
+                    userContentToInspect = textToInspect,
+                    images = images.take(4),
+                    guard = guard
+                )
+            ).getOrThrow()
+            if (response.text.isBlank()) Result.failure(IllegalStateException("Empty multimodal response"))
+            else Result.success(response.text.trim())
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -439,8 +669,12 @@ class GeminiAiService(private val context: Context) {
                     ?.content?.parts?.filterIsInstance<ImagePart>()
                     ?.firstOrNull()?.image
             }
-            if (bitmap != null) Result.success(bitmap)
-            else Result.failure(IllegalStateException("No image was returned by Nano Banana 2.1."))
+            if (bitmap != null) {
+                imageLaneVerified = true
+                Result.success(bitmap)
+            } else {
+                Result.failure(IllegalStateException("No image was returned by AI Image Generation."))
+            }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {

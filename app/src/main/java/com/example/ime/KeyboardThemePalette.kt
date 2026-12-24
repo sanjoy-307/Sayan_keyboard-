@@ -376,12 +376,32 @@ private fun decodeSampledFile(path: String, maxDim: Int): Bitmap? {
         while (opts.outWidth / sample > maxDim * 2 || opts.outHeight / sample > maxDim * 2) {
             sample *= 2
         }
-        BitmapFactory.decodeFile(
+        val decoded = BitmapFactory.decodeFile(
             path,
             BitmapFactory.Options().apply {
                 inSampleSize = max(1, sample)
                 inPreferredConfig = Bitmap.Config.RGB_565
             }
-        )
+        ) ?: return null
+        val orientation = runCatching {
+            android.media.ExifInterface(path).getAttributeInt(
+                android.media.ExifInterface.TAG_ORIENTATION,
+                android.media.ExifInterface.ORIENTATION_NORMAL
+            )
+        }.getOrDefault(android.media.ExifInterface.ORIENTATION_NORMAL)
+        val rotationDeg = when (orientation) {
+            android.media.ExifInterface.ORIENTATION_ROTATE_90 -> 90f
+            android.media.ExifInterface.ORIENTATION_ROTATE_180 -> 180f
+            android.media.ExifInterface.ORIENTATION_ROTATE_270 -> 270f
+            else -> 0f
+        }
+        if (rotationDeg == 0f) {
+            decoded
+        } else {
+            val matrix = android.graphics.Matrix().apply { postRotate(rotationDeg) }
+            val rotated = Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, matrix, true)
+            if (rotated !== decoded) decoded.recycle()
+            rotated
+        }
     }.getOrNull()
 }

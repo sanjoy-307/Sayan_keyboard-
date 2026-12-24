@@ -32,7 +32,15 @@ object PlatformCapabilityManager {
         "com.google.android.youtube"
     )
 
-    private val bankingHints = listOf("bank", "wallet", "pay", "bkash", "nagad", "rocket", "finance")
+    private val bankingTokenRegex = Regex("(^|[._-])(bank|banking|wallet|pay|payment|bkash|nagad|dbbl|dutchbangla|finance|fintech|upay|cellfin|googlepay|phonepe|paytm|paypal)($|[._-])")
+    private val knownBankingSubstrings = listOf("com.dbbl.mbs", "rocket.app", "bKash", "bkash", "nagad", "cellfin", "upay", "googlepay", "phonepe", "paytm", "paypal")
+
+    private fun isBankingOrPaymentPackage(pkgLower: String): Boolean {
+        if (pkgLower.isBlank()) return false
+        if (knownBankingSubstrings.any { it.lowercase() in pkgLower }) return true
+        if (bankingTokenRegex.containsMatchIn(pkgLower)) return true
+        return "rocket" in pkgLower && ("dbbl" in pkgLower || "bangla" in pkgLower || "bank" in pkgLower || "pay" in pkgLower)
+    }
 
     fun evaluateCapability(
         scenario: UniversalVoiceScenario,
@@ -53,7 +61,7 @@ object PlatformCapabilityManager {
             )
         }
 
-        if (bankingHints.any { it in pkg }) {
+        if (isBankingOrPaymentPackage(pkg)) {
             return CapabilityAssessment(
                 level = AudioCaptureCapability.HOST_RESTRICTED,
                 headline = "Host App Security Restriction",
@@ -81,41 +89,74 @@ object PlatformCapabilityManager {
         }
 
         return when (scenario) {
+            UniversalVoiceScenario.MOVIE,
+            UniversalVoiceScenario.DRAMA,
+            UniversalVoiceScenario.VIDEO,
             UniversalVoiceScenario.MOVIE_VIDEO -> {
                 if (pkg in drmVideoPackages) {
                     CapabilityAssessment(
                         level = AudioCaptureCapability.HOST_RESTRICTED,
-                        headline = "DRM Media Audio Protected",
-                        detail = "DRM-protected video streams block direct internal audio capture.",
-                        recommendedAlternative = "Use Subtitle Only mode or room microphone/speaker translation."
+                        headline = "${scenario.label}: DRM Media Audio Protected",
+                        detail = "Android blocks direct internal audio capture for DRM-protected streams. No fake audio or transcript is generated.",
+                        recommendedAlternative = "Use Subtitle Only mode, speaker-to-mic listening, or paste dialogue text to translate."
+                    )
+                } else if (!isCloudAiPermitted) {
+                    CapabilityAssessment(
+                        level = AudioCaptureCapability.ALTERNATIVE_MODE,
+                        headline = "${scenario.label}: Offline / Private Mode",
+                        detail = "Cloud AI translation is disabled by privacy settings or operating mode (Incognito / Private / Child Safe).",
+                        recommendedAlternative = "Bangla ↔ Banglish works on-device. Enable Cloud AI for other media language pairs."
                     )
                 } else {
                     CapabilityAssessment(
                         level = AudioCaptureCapability.ALTERNATIVE_MODE,
-                        headline = "Speaker/Mic & Subtitle Mode",
-                        detail = "Android keyboards cannot intercept arbitrary app playback audio directly.",
-                        recommendedAlternative = "Use speaker-to-mic listening, Subtitle / Text input, or Translated Voice output."
+                        headline = "${scenario.label}: Speaker/Mic & Subtitle Mode",
+                        detail = "Android keyboards cannot intercept arbitrary app playback audio directly (and DRM streams are always protected).",
+                        recommendedAlternative = "Use speaker-to-mic listening (AUTO/MANUAL), Subtitle Only output, or paste dialogue text to translate."
                     )
                 }
             }
 
             UniversalVoiceScenario.MEETING -> {
-                val label = if (pkg in meetingPackages) "Meeting App Detected" else "Meeting Translation Ready"
-                CapabilityAssessment(
-                    level = AudioCaptureCapability.ALTERNATIVE_MODE,
-                    headline = "$label (Mic + Speaker Labels)",
-                    detail = "Uses explicit user-started microphone translation rather than hidden call interception.",
-                    recommendedAlternative = "Enable speaker labels, live subtitles, and optional end-of-session summary."
-                )
+                if (!isCloudAiPermitted) {
+                    CapabilityAssessment(
+                        level = AudioCaptureCapability.ALTERNATIVE_MODE,
+                        headline = "Meeting Mode: Offline / Private Mode",
+                        detail = "Cloud AI translation and summaries are paused by privacy settings or operating mode.",
+                        recommendedAlternative = "Local speech capture & Bangla ↔ Banglish work offline; enable Cloud AI for multi-language summaries."
+                    )
+                } else {
+                    val label = if (pkg in meetingPackages) "Meeting App Detected" else "Meeting Translation Ready"
+                    CapabilityAssessment(
+                        level = AudioCaptureCapability.ALTERNATIVE_MODE,
+                        headline = "$label (Mic + Speaker Labels)",
+                        detail = "Uses explicit user-started microphone translation rather than hidden call interception.",
+                        recommendedAlternative = "Tap Start Meeting for live transcription, speaker labels, live notes & AI summary."
+                    )
+                }
             }
 
             UniversalVoiceScenario.SUPPORTED_APP -> {
                 when {
                     pkg in encryptedMessagingPackages -> CapabilityAssessment(
                         level = AudioCaptureCapability.ALTERNATIVE_MODE,
-                        headline = "Encrypted App — Supported Text & Mic Workflow",
-                        detail = "Direct encrypted call/audio interception is blocked by the host app.",
+                        headline = if (isCloudAiPermitted) {
+                            "Encrypted App — Supported Text & Mic Workflow"
+                        } else {
+                            "Encrypted App — Offline / Private Mode"
+                        },
+                        detail = if (isCloudAiPermitted) {
+                            "Direct encrypted call/audio interception is blocked by the host app."
+                        } else {
+                            "Cloud AI is disabled by privacy settings; only on-device Bangla ↔ Banglish translation is active."
+                        },
                         recommendedAlternative = "Use Voice → Translate → Insert, clipboard text translate, or live subtitle overlay."
+                    )
+                    !isCloudAiPermitted -> CapabilityAssessment(
+                        level = AudioCaptureCapability.ALTERNATIVE_MODE,
+                        headline = "Messaging Mode: Offline / Private Mode",
+                        detail = "Cloud AI is disabled by privacy settings or operating mode (Incognito / Private / Child Safe).",
+                        recommendedAlternative = "Use offline Bangla ↔ Banglish transliteration or enable Cloud AI for full translation."
                     )
                     else -> CapabilityAssessment(
                         level = AudioCaptureCapability.ALTERNATIVE_MODE,
@@ -134,6 +175,7 @@ object PlatformCapabilityManager {
             )
 
             UniversalVoiceScenario.CONVERSATION,
+            UniversalVoiceScenario.LIVE_TRANSLATION,
             UniversalVoiceScenario.LIVE_SPEECH,
             UniversalVoiceScenario.PRESENTATION,
             UniversalVoiceScenario.SUBTITLE_TEXT -> {
@@ -147,9 +189,9 @@ object PlatformCapabilityManager {
                 } else {
                     CapabilityAssessment(
                         level = AudioCaptureCapability.DIRECT_AVAILABLE,
-                        headline = "Direct Turn-Based Translation Available",
+                        headline = "${scenario.label}: Live Turn-Based Translation Ready",
                         detail = "Active only while you run a session. No background or silent microphone capture.",
-                        recommendedAlternative = "Tap Listen to translate speech, or type text directly."
+                        recommendedAlternative = "Choose AUTO for continuous turns or MANUAL for step-by-step control."
                     )
                 }
             }

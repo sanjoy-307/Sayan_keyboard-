@@ -119,26 +119,43 @@ class OfflineDictionaryEngine {
     private val personalWords = mutableMapOf<String, Int>()
     private val shortcuts = mutableMapOf<String, String>()
 
-    // Pre-computed static pools per layout to avoid per-keystroke allocations & enforce strict language separation
-    private val banglaPhoneticPool: Map<String, Int> = LinkedHashMap<String, Int>(banglaCore.size + banglishCore.size).apply {
-        putAll(banglaCore)
-        putAll(banglishCore)
-    }
-    private val banglishHybridPool: Map<String, Int> = LinkedHashMap<String, Int>(banglishCore.size + englishCore.size).apply {
-        putAll(banglishCore)
-        putAll(englishCore)
-    }
-    private val basePools: Map<KeyboardLayoutKind, Map<String, Int>> = mapOf(
-        KeyboardLayoutKind.ENGLISH_QWERTY to englishCore,
-        KeyboardLayoutKind.BANGLA_FIXED to banglaCore,
-        KeyboardLayoutKind.BANGLA_PROVAT to banglaCore,
-        KeyboardLayoutKind.BANGLA_NATIONAL to banglaCore,
-        KeyboardLayoutKind.BANGLA_CUSTOM to banglaCore,
-        KeyboardLayoutKind.BANGLA_PHONETIC to banglaPhoneticPool,
-        KeyboardLayoutKind.BANGLISH_HYBRID to banglishHybridPool,
-        KeyboardLayoutKind.HINDI_DEVANAGARI to hindiCore,
-        KeyboardLayoutKind.ARABIC_STANDARD to arabicCore
+    private data class PoolEntry(val word: String, val lower: String, val freq: Int)
+
+    private fun buildSortedPool(source: Map<String, Int>): List<PoolEntry> =
+        source.entries
+            .map { (w, f) -> PoolEntry(w, w.lowercase(), f) }
+            .sortedByDescending { it.freq }
+
+    // Pre-computed frequency-sorted static pools per layout to eliminate per-keystroke allocations/sorts
+    private val sortedEnglishPool: List<PoolEntry> = buildSortedPool(englishCore)
+    private val sortedBanglaPool: List<PoolEntry> = buildSortedPool(banglaCore)
+    private val sortedHindiPool: List<PoolEntry> = buildSortedPool(hindiCore)
+    private val sortedArabicPool: List<PoolEntry> = buildSortedPool(arabicCore)
+    private val sortedBanglaPhoneticPool: List<PoolEntry> = buildSortedPool(
+        LinkedHashMap<String, Int>(banglaCore.size + banglishCore.size).apply {
+            putAll(banglaCore)
+            putAll(banglishCore)
+        }
     )
+    private val sortedBanglishHybridPool: List<PoolEntry> = buildSortedPool(
+        LinkedHashMap<String, Int>(banglishCore.size + englishCore.size).apply {
+            putAll(banglishCore)
+            putAll(englishCore)
+        }
+    )
+    private val sortedPools: Map<KeyboardLayoutKind, List<PoolEntry>> = mapOf(
+        KeyboardLayoutKind.ENGLISH_QWERTY to sortedEnglishPool,
+        KeyboardLayoutKind.BANGLA_FIXED to sortedBanglaPool,
+        KeyboardLayoutKind.BANGLA_PROVAT to sortedBanglaPool,
+        KeyboardLayoutKind.BANGLA_NATIONAL to sortedBanglaPool,
+        KeyboardLayoutKind.BANGLA_CUSTOM to sortedBanglaPool,
+        KeyboardLayoutKind.BANGLA_PHONETIC to sortedBanglaPhoneticPool,
+        KeyboardLayoutKind.BANGLISH_HYBRID to sortedBanglishHybridPool,
+        KeyboardLayoutKind.HINDI_DEVANAGARI to sortedHindiPool,
+        KeyboardLayoutKind.ARABIC_STANDARD to sortedArabicPool
+    )
+    private val exactLowerSets: Map<KeyboardLayoutKind, Set<String>> =
+        sortedPools.mapValues { (_, list) -> list.mapTo(HashSet(list.size * 2)) { it.lower } }
 
     private fun isPersonalWordCompatible(word: String, layout: KeyboardLayoutKind): Boolean {
         if (word.isEmpty()) return false
@@ -150,7 +167,11 @@ class OfflineDictionaryEngine {
             KeyboardLayoutKind.BANGLA_NATIONAL,
             KeyboardLayoutKind.BANGLA_CUSTOM -> first in 0x0980..0x09FF
             KeyboardLayoutKind.HINDI_DEVANAGARI -> first in 0x0900..0x097F
-            KeyboardLayoutKind.ARABIC_STANDARD -> first in 0x0600..0x06FF
+            KeyboardLayoutKind.ARABIC_STANDARD -> first in 0x0600..0x06FF ||
+                first in 0x0750..0x077F ||
+                first in 0x08A0..0x08FF ||
+                first in 0xFB50..0xFDFF ||
+                first in 0xFE70..0xFEFF
             KeyboardLayoutKind.BANGLA_PHONETIC,
             KeyboardLayoutKind.BANGLISH_HYBRID -> true
         }
@@ -161,21 +182,34 @@ class OfflineDictionaryEngine {
         personalWords.clear()
         words.forEach { (w, freq) -> personalWords[w] = freq }
         shortcuts.clear()
-        shortcutPairs.forEach { (trigger, expansion) -> shortcuts[trigger.lowercase()] = expansion }
+        shortcutPairs.forEach { (trigger, expansion) ->
+            val key = trigger.trim().lowercase()
+            if (key.isNotEmpty()) shortcuts[key] = expansion
+        }
     }
 
     @Synchronized
     fun learnWord(word: String, previousWord: String? = null) {
         val clean = word.trim()
         if (clean.length < 2) return
+        if (personalWords.size >= 1000 && !personalWords.containsKey(clean)) {
+            val lowestKey = personalWords.entries.minByOrNull { it.value }?.key
+            if (lowestKey != null) personalWords.remove(lowestKey)
+        }
         personalWords[clean] = (personalWords[clean] ?: 500) + 25
         if (!previousWord.isNullOrBlank()) {
             val prevKey = previousWord.trim().lowercase()
-            val list = bigrams.getOrPut(prevKey) { mutableListOf() }
-            if (!list.contains(clean)) {
-                list.add(0, clean)
-                if (list.size > 6) list.removeAt(list.lastIndex)
+            if (bigrams.size >= 500 && !bigrams.containsKey(prevKey)) {
+                val iter = bigrams.iterator()
+                if (iter.hasNext()) {
+                    iter.next()
+                    iter.remove()
+                }
             }
+            val list = bigrams.getOrPut(prevKey) { mutableListOf() }
+            list.remove(clean)
+            list.add(0, clean)
+            if (list.size > 6) list.removeAt(list.lastIndex)
         }
     }
 
@@ -236,13 +270,15 @@ class OfflineDictionaryEngine {
     fun suggestForPrefix(
         prefix: String,
         layout: KeyboardLayoutKind,
-        limit: Int = 3
+        limit: Int = 3,
+        allowFuzzy: Boolean = true
     ): List<String> {
         val q = prefix.trim()
-        if (q.isEmpty()) return emptyList()
+        if (q.isEmpty() || limit <= 0) return emptyList()
+        val qLower = q.lowercase()
 
         // Shortcut expansion comes first!
-        shortcuts[q.lowercase()]?.let { expanded ->
+        shortcuts[qLower]?.let { expanded ->
             return listOf(expanded)
         }
 
@@ -252,63 +288,78 @@ class OfflineDictionaryEngine {
             layout != KeyboardLayoutKind.HINDI_DEVANAGARI &&
             layout != KeyboardLayoutKind.ARABIC_STANDARD
         ) {
-            banglishCorrectionMap[q.lowercase()]?.let { corrected ->
+            banglishCorrectionMap[qLower]?.let { corrected ->
                 results.add(corrected)
             }
         }
 
-        // In Bangla Phonetic or Banglish Hybrid, include smart Banglish -> Bangla conversion
-        // while keeping normal English words untouched in Banglish Hybrid mode.
-        if (layout == KeyboardLayoutKind.BANGLA_PHONETIC ||
-            (layout == KeyboardLayoutKind.BANGLISH_HYBRID && !BanglishTransliterator.isLikelyEnglishWord(q))
-        ) {
+        // In Bangla Phonetic, include smart Banglish -> Bangla conversion.
+        // Keep BANGLISH_HYBRID suggestions in Latin script so Romanized typing stays consistent.
+        if (layout == KeyboardLayoutKind.BANGLA_PHONETIC) {
             val transliterated = BanglishTransliterator.transliterateWord(q)
             if (transliterated.isNotBlank() && transliterated != q) {
                 results.add(transliterated)
             }
         }
+        if (results.size >= limit) return results.take(limit)
 
-        val basePool = basePools[layout] ?: englishCore
-        val prefixHits = ArrayList<Pair<String, Int>>(limit + 4)
-
-        for ((word, freq) in personalWords) {
-            if (word.startsWith(q, ignoreCase = true) && isPersonalWordCompatible(word, layout)) {
-                prefixHits.add(word to freq)
-            }
-        }
-        for ((word, freq) in basePool) {
-            if (word.startsWith(q, ignoreCase = true)) {
-                prefixHits.add(word to freq)
-            }
-        }
-        prefixHits.sortByDescending { it.second }
-        for ((word, _) in prefixHits) {
-            results.add(word)
-            if (results.size >= limit) return results.take(limit)
-        }
-
-        if (results.size < limit && q.length >= 3) {
-            val qLower = q.lowercase()
-            val fuzzyHits = ArrayList<Triple<String, Int, Int>>(8)
-            for ((word, freq) in basePool) {
-                if (kotlin.math.abs(word.length - qLower.length) > 2) continue
-                val dist = levenshtein(qLower, word.lowercase())
-                if (dist in 1..2) fuzzyHits.add(Triple(word, dist, freq))
-            }
+        // Check personal words first (usually small, high user priority)
+        if (personalWords.isNotEmpty()) {
+            val personalHits = ArrayList<Pair<String, Int>>(4)
             for ((word, freq) in personalWords) {
-                if (!isPersonalWordCompatible(word, layout)) continue
-                if (kotlin.math.abs(word.length - qLower.length) > 2) continue
-                val dist = levenshtein(qLower, word.lowercase())
-                if (dist in 1..2) fuzzyHits.add(Triple(word, dist, freq))
+                if (word.startsWith(q, ignoreCase = true) && isPersonalWordCompatible(word, layout)) {
+                    personalHits.add(word to freq)
+                }
             }
-            fuzzyHits.sortWith(compareBy<Triple<String, Int, Int>> { it.second }.thenByDescending { it.third })
+            if (personalHits.size > 1) {
+                personalHits.sortByDescending { it.second }
+            }
+            for ((word, _) in personalHits) {
+                results.add(word)
+                if (results.size >= limit) return results.toList()
+            }
+        }
+
+        // Base pool is already sorted by frequency descending with pre-lowercased keys -> O(N) single pass, zero sort!
+        val sortedPool = sortedPools[layout] ?: sortedEnglishPool
+        for (i in sortedPool.indices) {
+            val entry = sortedPool[i]
+            if (entry.lower.startsWith(qLower)) {
+                results.add(entry.word)
+                if (results.size >= limit) return results.toList()
+            }
+        }
+
+        if (allowFuzzy && results.size < limit && qLower.length >= 3) {
+            val fuzzyHits = ArrayList<Triple<String, Int, Int>>(6)
+            val qLen = qLower.length
+            val maxScan = sortedPool.size.coerceAtMost(140)
+            for (i in 0 until maxScan) {
+                val entry = sortedPool[i]
+                if (kotlin.math.abs(entry.lower.length - qLen) > 2) continue
+                val dist = levenshtein(qLower, entry.lower)
+                if (dist in 1..2) fuzzyHits.add(Triple(entry.word, dist, entry.freq))
+            }
+            if (personalWords.isNotEmpty()) {
+                var scanned = 0
+                for ((word, freq) in personalWords) {
+                    if (++scanned > 60) break
+                    if (!isPersonalWordCompatible(word, layout)) continue
+                    if (kotlin.math.abs(word.length - qLen) > 2) continue
+                    val dist = levenshtein(qLower, word.lowercase())
+                    if (dist in 1..2) fuzzyHits.add(Triple(word, dist, freq))
+                }
+            }
+            if (fuzzyHits.size > 1) {
+                fuzzyHits.sortWith(compareBy<Triple<String, Int, Int>> { it.second }.thenByDescending { it.third })
+            }
             for ((word, _, _) in fuzzyHits) {
                 results.add(word)
                 if (results.size >= limit) break
             }
         }
 
-        return results.take(limit)
+        return results.toList()
     }
 
     @Synchronized
@@ -322,17 +373,19 @@ class OfflineDictionaryEngine {
             clean.contains('\\') ||
             clean.contains('_') ||
             clean.contains('.') ||
+            clean.contains('^') ||
+            clean.contains(':') ||
             clean.startsWith('#') ||
             clean.startsWith(';') ||
             (clean.length <= 5 && clean.all { it.isUpperCase() })
         ) {
             return word
         }
-        banglishCorrectionMap[clean.lowercase()]?.let { mapped ->
+        val cleanLower = clean.lowercase()
+        banglishCorrectionMap[cleanLower]?.let { mapped ->
             if (layout != KeyboardLayoutKind.ENGLISH_QWERTY &&
                 layout != KeyboardLayoutKind.HINDI_DEVANAGARI &&
-                layout != KeyboardLayoutKind.ARABIC_STANDARD &&
-                !(layout == KeyboardLayoutKind.BANGLISH_HYBRID && BanglishTransliterator.isLikelyEnglishWord(clean))
+                layout != KeyboardLayoutKind.ARABIC_STANDARD
             ) {
                 return mapped
             }
@@ -343,8 +396,8 @@ class OfflineDictionaryEngine {
         if (layout == KeyboardLayoutKind.BANGLISH_HYBRID && BanglishTransliterator.isLikelyEnglishWord(clean)) {
             return word
         }
-        val pool = basePools[layout] ?: englishCore
-        if (pool.keys.any { it.equals(clean, ignoreCase = true) } ||
+        val exactSet = exactLowerSets[layout] ?: emptySet()
+        if (cleanLower in exactSet ||
             personalWords.keys.any { it.equals(clean, ignoreCase = true) }
         ) {
             return word
@@ -353,18 +406,25 @@ class OfflineDictionaryEngine {
         if (clean.length < 3 && clean.all { it in 'A'..'Z' || it in 'a'..'z' }) {
             return word
         }
-        val best = pool.entries
-            .mapNotNull { (candidate, freq) ->
-                val dist = damerauDistance(clean.lowercase(), candidate.lowercase())
-                if (dist == 1) candidate to freq else null
+        val sortedPool = sortedPools[layout] ?: sortedEnglishPool
+        val cleanLen = cleanLower.length
+        var bestWord: String? = null
+        for (i in sortedPool.indices) {
+            val entry = sortedPool[i]
+            if (kotlin.math.abs(entry.lower.length - cleanLen) > 1) continue
+            if (damerauDistance(cleanLower, entry.lower) == 1) {
+                bestWord = entry.word
+                break // sortedPool is pre-sorted descending by frequency, first hit is highest frequency!
             }
-            .maxByOrNull { it.second }
-            ?.first ?: return word
+        }
+        val best = bestWord ?: return word
 
-        return if (clean.first().isUpperCase() && best.first().isLowerCase()) {
-            best.replaceFirstChar { it.uppercaseChar() }
-        } else {
-            best
+        return when {
+            clean.length >= 2 && clean.filter { it.isLetter() }.let { it.isNotEmpty() && it.all(Char::isUpperCase) } ->
+                best.uppercase()
+            clean.first().isUpperCase() && best.first().isLowerCase() ->
+                best.replaceFirstChar { it.uppercaseChar() }
+            else -> best
         }
     }
 

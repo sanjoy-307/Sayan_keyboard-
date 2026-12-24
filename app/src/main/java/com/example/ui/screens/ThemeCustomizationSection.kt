@@ -67,6 +67,12 @@ fun KeyboardStudioSection(
         }
     }
 
+    // 0. Independent ON/OFF Controls for every optional feature
+    com.example.ui.components.FeatureControlsCard(
+        viewModel = viewModel,
+        prefs = prefs
+    )
+
     // 1. User Operating Modes (8 Modes)
     Card(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -293,23 +299,60 @@ fun KeyboardStudioSection(
                 }
             }
 
-            Text("Key Height: ${prefs.keyHeightDp}dp")
-            Slider(value = prefs.keyHeightDp.toFloat(), onValueChange = { v -> viewModel.updatePrefs { it.copy(keyHeightDp = v.toInt()) } }, valueRange = 48f..68f)
+            var draftKeyHeight by remember(prefs.keyHeightDp) { androidx.compose.runtime.mutableFloatStateOf(prefs.keyHeightDp.toFloat()) }
+            var draftKeySpacing by remember(prefs.keySpacingDp) { androidx.compose.runtime.mutableFloatStateOf(prefs.keySpacingDp.toFloat()) }
+            var draftFontSize by remember(prefs.fontSizeSp) { androidx.compose.runtime.mutableFloatStateOf(prefs.fontSizeSp.toFloat()) }
+            var draftKeyAlpha by remember(prefs.keyAlpha) { androidx.compose.runtime.mutableFloatStateOf(prefs.keyAlpha) }
+            var draftBorderWidth by remember(prefs.keyBorderWidthDp) { androidx.compose.runtime.mutableFloatStateOf(prefs.keyBorderWidthDp) }
+            var draftShadowDepth by remember(prefs.keyShadowDp) { androidx.compose.runtime.mutableFloatStateOf(prefs.keyShadowDp) }
 
-            Text("Key Spacing: ${prefs.keySpacingDp}dp")
-            Slider(value = prefs.keySpacingDp.toFloat(), onValueChange = { v -> viewModel.updatePrefs { it.copy(keySpacingDp = v.toInt()) } }, valueRange = 2f..9f)
+            Text("Key Height: ${draftKeyHeight.toInt()}dp")
+            Slider(
+                value = draftKeyHeight,
+                onValueChange = { draftKeyHeight = it },
+                onValueChangeFinished = { viewModel.updatePrefs { it.copy(keyHeightDp = draftKeyHeight.toInt()) } },
+                valueRange = 48f..68f
+            )
 
-            Text("Key Font Size: ${prefs.fontSizeSp}sp")
-            Slider(value = prefs.fontSizeSp.toFloat(), onValueChange = { v -> viewModel.updatePrefs { it.copy(fontSizeSp = v.toInt()) } }, valueRange = 13f..23f)
+            Text("Key Spacing: ${draftKeySpacing.toInt()}dp")
+            Slider(
+                value = draftKeySpacing,
+                onValueChange = { draftKeySpacing = it },
+                onValueChangeFinished = { viewModel.updatePrefs { it.copy(keySpacingDp = draftKeySpacing.toInt()) } },
+                valueRange = 2f..9f
+            )
 
-            Text("Key Transparency: ${(prefs.keyAlpha * 100).toInt()}%")
-            Slider(value = prefs.keyAlpha, onValueChange = { v -> viewModel.updatePrefs { it.copy(keyAlpha = v) } }, valueRange = 0.4f..1.0f)
+            Text("Key Font Size: ${draftFontSize.toInt()}sp")
+            Slider(
+                value = draftFontSize,
+                onValueChange = { draftFontSize = it },
+                onValueChangeFinished = { viewModel.updatePrefs { it.copy(fontSizeSp = draftFontSize.toInt()) } },
+                valueRange = 13f..23f
+            )
 
-            Text("Key Border Width: ${"%.1f".format(prefs.keyBorderWidthDp)}dp")
-            Slider(value = prefs.keyBorderWidthDp, onValueChange = { v -> viewModel.updatePrefs { it.copy(keyBorderWidthDp = v) } }, valueRange = 0f..2.5f)
+            Text("Key Transparency: ${(draftKeyAlpha * 100).toInt()}%")
+            Slider(
+                value = draftKeyAlpha,
+                onValueChange = { draftKeyAlpha = it },
+                onValueChangeFinished = { viewModel.updatePrefs { it.copy(keyAlpha = draftKeyAlpha) } },
+                valueRange = 0.4f..1.0f
+            )
 
-            Text("Key Shadow Depth: ${"%.1f".format(prefs.keyShadowDp)}dp")
-            Slider(value = prefs.keyShadowDp, onValueChange = { v -> viewModel.updatePrefs { it.copy(keyShadowDp = v) } }, valueRange = 0f..5f)
+            Text("Key Border Width: ${"%.1f".format(draftBorderWidth)}dp")
+            Slider(
+                value = draftBorderWidth,
+                onValueChange = { draftBorderWidth = it },
+                onValueChangeFinished = { viewModel.updatePrefs { it.copy(keyBorderWidthDp = draftBorderWidth) } },
+                valueRange = 0f..2.5f
+            )
+
+            Text("Key Shadow Depth: ${"%.1f".format(draftShadowDepth)}dp")
+            Slider(
+                value = draftShadowDepth,
+                onValueChange = { draftShadowDepth = it },
+                onValueChangeFinished = { viewModel.updatePrefs { it.copy(keyShadowDp = draftShadowDepth) } },
+                valueRange = 0f..5f
+            )
 
             ToggleRow("Always Show Dedicated Number Row", prefs.showNumberRow) { v ->
                 viewModel.updatePrefs { it.copy(showNumberRow = v) }

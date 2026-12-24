@@ -9,6 +9,7 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.intPreferencesKey
+import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.core.language.KeyboardLayoutKind
@@ -98,8 +99,41 @@ data class KeyboardPreferences(
     val uvMovieOutputMode: MovieOutputMode = MovieOutputMode.TRANSLATED_VOICE,
     val uvSpeakerIdEnabled: Boolean = true,
     val uvHistoryRetention: TranslationRetention = TranslationRetention.DELETE_AFTER_SESSION,
-    val uvFloatingBubbleEnabled: Boolean = false
+    val uvFloatingBubbleEnabled: Boolean = false,
+    // Voice Settings & Performance Mode
+    val voiceSilenceTimeoutSec: Int = 5, // 5 or 10 seconds
+    val voiceAutoStopEnabled: Boolean = true,
+    val voiceLanguageOverride: String = "AUTO", // AUTO, en-US, bn-BD, hi-IN, ar-SA
+    val performanceModeEnabled: Boolean = false,
+    // One-shot user-shared text handoff from MainActivity (ACTION_SEND / ACTION_PROCESS_TEXT) to IME
+    val pendingSharedSmartReplyText: String = "",
+    val pendingSharedSmartReplyAtMs: Long = 0L,
+    // App Lock & Biometric Authentication (DEF-066)
+    val appLockEnabled: Boolean = false,
+    val biometricUnlockEnabled: Boolean = false,
+    val appLockPinHash: String = "",
+    val appLockPinSalt: String = "",
+    val appLockFailedAttempts: Int = 0,
+    val appLockLockoutUntilMs: Long = 0L,
+    val appLockLockoutUntilElapsedMs: Long = 0L,
+    val appLockLockoutBootCount: Int = -1,
+    // Independent optional feature toggles (each strictly isolated)
+    val showTypingSpeedMeter: Boolean = true,
+    val voiceEnabled: Boolean = true,
+    val universalVoiceEnabled: Boolean = true,
+    val ttsEnabled: Boolean = true,
+    val smartReplyEnabled: Boolean = true,
+    val suggestionsEnabled: Boolean = true,
+    val autocorrectEnabled: Boolean = true,
+    val swipeTypingEnabled: Boolean = true,
+    val clipboardHistoryEnabled: Boolean = true,
+    val translationEnabled: Boolean = true,
+    val cameraOcrEnabled: Boolean = true,
+    val developerToolsEnabled: Boolean = true
 ) {
+    fun isAppLockConfigured(): Boolean =
+        appLockEnabled && appLockPinHash.isNotBlank() && appLockPinSalt.isNotBlank()
+
     fun isCloudAiPermitted(): Boolean =
         allowCloudAi &&
             !incognitoMode &&
@@ -108,6 +142,151 @@ data class KeyboardPreferences(
 
     fun isAutocorrectEnabledFor(layout: KeyboardLayoutKind): Boolean =
         layout.name !in perSlotAutocorrectDisabled
+
+    fun resolveVoiceLocale(layout: KeyboardLayoutKind): String {
+        val override = voiceLanguageOverride.trim()
+        if (override.isNotEmpty() && !override.equals("AUTO", ignoreCase = true)) {
+            return override
+        }
+        return when (layout) {
+            KeyboardLayoutKind.BANGLA_PHONETIC,
+            KeyboardLayoutKind.BANGLA_FIXED,
+            KeyboardLayoutKind.BANGLA_PROVAT,
+            KeyboardLayoutKind.BANGLA_NATIONAL,
+            KeyboardLayoutKind.BANGLA_CUSTOM,
+            KeyboardLayoutKind.BANGLISH_HYBRID -> "bn-BD"
+            KeyboardLayoutKind.HINDI_DEVANAGARI -> "hi-IN"
+            KeyboardLayoutKind.ARABIC_STANDARD -> "ar-SA"
+            KeyboardLayoutKind.ENGLISH_QWERTY -> "en-US"
+        }
+    }
+
+    fun resolvePreferredTtsLocale(layout: KeyboardLayoutKind): String {
+        val pref = uvPreferredLanguageCode.lowercase().trim()
+        return when {
+            pref == "bn-latn" -> "en-US"
+            pref == "bn" -> "bn-BD"
+            pref == "en" -> "en-US"
+            pref == "hi" -> "hi-IN"
+            pref == "ar" -> "ar-SA"
+            pref == "ja" -> "ja-JP"
+            pref == "zh" -> "zh-CN"
+            pref == "es" -> "es-ES"
+            pref == "fr" -> "fr-FR"
+            pref == "de" -> "de-DE"
+            pref == "ko" -> "ko-KR"
+            pref == "ru" -> "ru-RU"
+            else -> resolveVoiceLocale(layout)
+        }
+    }
+
+    fun preferredLanguageLabel(layout: KeyboardLayoutKind): String {
+        val pref = uvPreferredLanguageCode.lowercase().trim()
+        return when (pref) {
+            "bn" -> "Bangla"
+            "bn-latn" -> "Banglish"
+            "en" -> "English"
+            "hi" -> "Hindi"
+            "ar" -> "Arabic"
+            "ja" -> "Japanese"
+            "zh" -> "Chinese"
+            "es" -> "Spanish"
+            "fr" -> "French"
+            "de" -> "German"
+            "ko" -> "Korean"
+            "ru" -> "Russian"
+            else -> when (layout) {
+                KeyboardLayoutKind.BANGLA_PHONETIC,
+                KeyboardLayoutKind.BANGLA_FIXED,
+                KeyboardLayoutKind.BANGLA_PROVAT,
+                KeyboardLayoutKind.BANGLA_NATIONAL,
+                KeyboardLayoutKind.BANGLA_CUSTOM -> "Bangla"
+                KeyboardLayoutKind.BANGLISH_HYBRID -> "Banglish"
+                KeyboardLayoutKind.HINDI_DEVANAGARI -> "Hindi"
+                KeyboardLayoutKind.ARABIC_STANDARD -> "Arabic"
+                KeyboardLayoutKind.ENGLISH_QWERTY -> "English"
+            }
+        }
+    }
+
+    /**
+     * Single source of truth: updating Preferred Language keeps keyboard layout,
+     * voice locale override, and partner language pair consistent (never X -> X).
+     */
+    fun withPreferredLanguage(code: String): KeyboardPreferences {
+        val normalized = code.lowercase().trim().ifEmpty { "bn" }
+        val prevPreferred = uvPreferredLanguageCode.lowercase().trim()
+        val prevOther = uvOtherLanguageCode.lowercase().trim()
+        val nextOther = when {
+            normalized == prevOther && prevPreferred.isNotEmpty() && prevPreferred != normalized -> prevPreferred
+            normalized == prevOther -> if (normalized == "en") "bn" else "en"
+            else -> uvOtherLanguageCode
+        }
+        val nextLayout = when (normalized) {
+            "bn" -> when (activeLayout) {
+                KeyboardLayoutKind.BANGLA_PHONETIC,
+                KeyboardLayoutKind.BANGLA_FIXED,
+                KeyboardLayoutKind.BANGLA_PROVAT,
+                KeyboardLayoutKind.BANGLA_NATIONAL,
+                KeyboardLayoutKind.BANGLA_CUSTOM -> activeLayout
+                else -> KeyboardLayoutKind.BANGLA_PHONETIC
+            }
+            "bn-latn" -> KeyboardLayoutKind.BANGLISH_HYBRID
+            "en" -> KeyboardLayoutKind.ENGLISH_QWERTY
+            "hi" -> KeyboardLayoutKind.HINDI_DEVANAGARI
+            "ar" -> KeyboardLayoutKind.ARABIC_STANDARD
+            else -> activeLayout
+        }
+        return copy(
+            uvPreferredLanguageCode = normalized,
+            uvOtherLanguageCode = nextOther,
+            activeLayout = nextLayout,
+            voiceLanguageOverride = "AUTO"
+        )
+    }
+
+    /**
+     * Single source of truth: switching keyboard layout also updates Preferred Language
+     * and auto-swaps the partner language if they would collide.
+     */
+    fun withLayoutSwitched(newLayout: KeyboardLayoutKind): KeyboardPreferences {
+        val mappedCode = when (newLayout) {
+            KeyboardLayoutKind.BANGLA_PHONETIC,
+            KeyboardLayoutKind.BANGLA_FIXED,
+            KeyboardLayoutKind.BANGLA_PROVAT,
+            KeyboardLayoutKind.BANGLA_NATIONAL,
+            KeyboardLayoutKind.BANGLA_CUSTOM -> "bn"
+            KeyboardLayoutKind.BANGLISH_HYBRID -> "bn-Latn"
+            KeyboardLayoutKind.HINDI_DEVANAGARI -> "hi"
+            KeyboardLayoutKind.ARABIC_STANDARD -> "ar"
+            KeyboardLayoutKind.ENGLISH_QWERTY -> "en"
+        }
+        val prevPreferred = uvPreferredLanguageCode.lowercase().trim()
+        val prevOther = uvOtherLanguageCode.lowercase().trim()
+        val mappedLower = mappedCode.lowercase()
+        val nextOther = when {
+            mappedLower == prevOther && prevPreferred.isNotEmpty() && prevPreferred != mappedLower -> prevPreferred
+            mappedLower == prevOther -> if (mappedLower == "en") "bn" else "en"
+            else -> uvOtherLanguageCode
+        }
+        return copy(
+            activeLayout = newLayout,
+            voiceLanguageOverride = "AUTO",
+            uvPreferredLanguageCode = mappedCode,
+            uvOtherLanguageCode = nextOther
+        )
+    }
+
+    fun resolveVoiceLocaleShortLabel(layout: KeyboardLayoutKind): String {
+        val tag = resolveVoiceLocale(layout)
+        return when {
+            layout == KeyboardLayoutKind.BANGLISH_HYBRID && voiceLanguageOverride.equals("AUTO", ignoreCase = true) -> "BN→En"
+            tag.startsWith("bn", ignoreCase = true) -> "BN"
+            tag.startsWith("hi", ignoreCase = true) -> "HI"
+            tag.startsWith("ar", ignoreCase = true) -> "AR"
+            else -> "EN"
+        }
+    }
 }
 
 class LipiPreferencesRepository(private val context: Context) {
@@ -164,6 +343,32 @@ class LipiPreferencesRepository(private val context: Context) {
         val UV_SPEAKER_ID = booleanPreferencesKey("uv_speaker_id")
         val UV_RETENTION = stringPreferencesKey("uv_retention")
         val UV_FLOATING_BUBBLE = booleanPreferencesKey("uv_floating_bubble")
+        val VOICE_SILENCE_TIMEOUT_SEC = intPreferencesKey("voice_silence_timeout_sec")
+        val VOICE_AUTO_STOP_ENABLED = booleanPreferencesKey("voice_auto_stop_enabled")
+        val VOICE_LANGUAGE_OVERRIDE = stringPreferencesKey("voice_language_override")
+        val PERFORMANCE_MODE_ENABLED = booleanPreferencesKey("performance_mode_enabled")
+        val PENDING_SHARED_SR_TEXT = stringPreferencesKey("pending_shared_sr_text")
+        val PENDING_SHARED_SR_AT_MS = longPreferencesKey("pending_shared_sr_at_ms")
+        val APP_LOCK_ENABLED = booleanPreferencesKey("app_lock_enabled")
+        val BIOMETRIC_UNLOCK_ENABLED = booleanPreferencesKey("biometric_unlock_enabled")
+        val APP_LOCK_PIN_HASH = stringPreferencesKey("app_lock_pin_hash")
+        val APP_LOCK_PIN_SALT = stringPreferencesKey("app_lock_pin_salt")
+        val APP_LOCK_FAILED_ATTEMPTS = intPreferencesKey("app_lock_failed_attempts")
+        val APP_LOCK_LOCKOUT_UNTIL_MS = longPreferencesKey("app_lock_lockout_until_ms")
+        val APP_LOCK_LOCKOUT_UNTIL_ELAPSED_MS = longPreferencesKey("app_lock_lockout_until_elapsed_ms")
+        val APP_LOCK_LOCKOUT_BOOT_COUNT = intPreferencesKey("app_lock_lockout_boot_count")
+        val SHOW_TYPING_SPEED_METER = booleanPreferencesKey("show_typing_speed_meter")
+        val VOICE_ENABLED = booleanPreferencesKey("voice_enabled")
+        val UNIVERSAL_VOICE_ENABLED = booleanPreferencesKey("universal_voice_enabled")
+        val TTS_ENABLED = booleanPreferencesKey("tts_enabled")
+        val SMART_REPLY_ENABLED = booleanPreferencesKey("smart_reply_enabled")
+        val SUGGESTIONS_ENABLED = booleanPreferencesKey("suggestions_enabled")
+        val AUTOCORRECT_ENABLED = booleanPreferencesKey("autocorrect_enabled")
+        val SWIPE_TYPING_ENABLED = booleanPreferencesKey("swipe_typing_enabled")
+        val CLIPBOARD_HISTORY_ENABLED = booleanPreferencesKey("clipboard_history_enabled")
+        val TRANSLATION_ENABLED = booleanPreferencesKey("translation_enabled")
+        val CAMERA_OCR_ENABLED = booleanPreferencesKey("camera_ocr_enabled")
+        val DEVELOPER_TOOLS_ENABLED = booleanPreferencesKey("developer_tools_enabled")
     }
 
     val preferences: Flow<KeyboardPreferences> = context.lipiDataStore.data
@@ -219,19 +424,83 @@ class LipiPreferencesRepository(private val context: Context) {
             mutable[Keys.CLIPBOARD_EXPIRE_HOURS] = next.clipboardAutoExpireHours.coerceIn(0, 168)
             mutable[Keys.ONBOARDING_COMPLETED] = next.onboardingCompleted
             mutable[Keys.UV_MODE] = next.universalVoiceMode.name
-            mutable[Keys.UV_PREFERRED_LANG] = next.uvPreferredLanguageCode
-            mutable[Keys.UV_OTHER_LANG] = next.uvOtherLanguageCode
+            val rawPref = next.uvPreferredLanguageCode.trim().ifBlank { "bn" }
+            val rawOther = next.uvOtherLanguageCode.trim().ifBlank {
+                if (rawPref.equals("en", ignoreCase = true)) "bn" else "en"
+            }
+            val safeOther = if (rawPref.equals(rawOther, ignoreCase = true) && !rawPref.equals("auto", ignoreCase = true)) {
+                if (rawPref.equals("en", ignoreCase = true)) "bn" else "en"
+            } else {
+                rawOther
+            }
+            mutable[Keys.UV_PREFERRED_LANG] = rawPref
+            mutable[Keys.UV_OTHER_LANG] = safeOther
             mutable[Keys.UV_MY_LANGUAGES] = next.uvMyLanguagesCsv.ifBlank { "bn,en,hi,ar,ja" }
             mutable[Keys.UV_AUTO_DETECT] = next.uvAutoDetectLanguage
             mutable[Keys.UV_TWO_WAY] = next.uvTwoWayEnabled
             mutable[Keys.UV_SUBTITLE] = next.uvSubtitleEnabled
             mutable[Keys.UV_VOICE_PROFILE] = next.uvVoiceProfile.name
-            mutable[Keys.UV_VOICE_SPEED] = next.uvVoiceSpeed.coerceIn(0.8f, 1.5f)
+            mutable[Keys.UV_VOICE_SPEED] = next.uvVoiceSpeed.coerceIn(0.6f, 2.0f)
             mutable[Keys.UV_MOVIE_OUTPUT] = next.uvMovieOutputMode.name
             mutable[Keys.UV_SPEAKER_ID] = next.uvSpeakerIdEnabled
             mutable[Keys.UV_RETENTION] = next.uvHistoryRetention.name
             mutable[Keys.UV_FLOATING_BUBBLE] = next.uvFloatingBubbleEnabled
+            mutable[Keys.VOICE_SILENCE_TIMEOUT_SEC] = if (next.voiceSilenceTimeoutSec < 5) 5 else next.voiceSilenceTimeoutSec.coerceAtMost(30)
+            mutable[Keys.VOICE_AUTO_STOP_ENABLED] = next.voiceAutoStopEnabled
+            mutable[Keys.VOICE_LANGUAGE_OVERRIDE] = next.voiceLanguageOverride.ifBlank { "AUTO" }
+            mutable[Keys.PERFORMANCE_MODE_ENABLED] = next.performanceModeEnabled
+            mutable[Keys.PENDING_SHARED_SR_TEXT] = next.pendingSharedSmartReplyText.take(2000)
+            mutable[Keys.PENDING_SHARED_SR_AT_MS] = next.pendingSharedSmartReplyAtMs
+            mutable[Keys.APP_LOCK_ENABLED] = next.appLockEnabled
+            mutable[Keys.BIOMETRIC_UNLOCK_ENABLED] = next.biometricUnlockEnabled
+            mutable[Keys.APP_LOCK_PIN_HASH] = next.appLockPinHash
+            mutable[Keys.APP_LOCK_PIN_SALT] = next.appLockPinSalt
+            mutable[Keys.APP_LOCK_FAILED_ATTEMPTS] = next.appLockFailedAttempts.coerceAtLeast(0)
+            mutable[Keys.APP_LOCK_LOCKOUT_UNTIL_MS] = next.appLockLockoutUntilMs.coerceAtLeast(0L)
+            mutable[Keys.APP_LOCK_LOCKOUT_UNTIL_ELAPSED_MS] = next.appLockLockoutUntilElapsedMs.coerceAtLeast(0L)
+            mutable[Keys.APP_LOCK_LOCKOUT_BOOT_COUNT] = next.appLockLockoutBootCount
+            mutable[Keys.SHOW_TYPING_SPEED_METER] = next.showTypingSpeedMeter
+            mutable[Keys.VOICE_ENABLED] = next.voiceEnabled
+            mutable[Keys.UNIVERSAL_VOICE_ENABLED] = next.universalVoiceEnabled
+            mutable[Keys.TTS_ENABLED] = next.ttsEnabled
+            mutable[Keys.SMART_REPLY_ENABLED] = next.smartReplyEnabled
+            mutable[Keys.SUGGESTIONS_ENABLED] = next.suggestionsEnabled
+            mutable[Keys.AUTOCORRECT_ENABLED] = next.autocorrectEnabled
+            mutable[Keys.SWIPE_TYPING_ENABLED] = next.swipeTypingEnabled
+            mutable[Keys.CLIPBOARD_HISTORY_ENABLED] = next.clipboardHistoryEnabled
+            mutable[Keys.TRANSLATION_ENABLED] = next.translationEnabled
+            mutable[Keys.CAMERA_OCR_ENABLED] = next.cameraOcrEnabled
+            mutable[Keys.DEVELOPER_TOOLS_ENABLED] = next.developerToolsEnabled
         }
+    }
+
+    suspend fun setPendingSharedSmartReplyText(
+        rawText: String,
+        nowMs: Long = System.currentTimeMillis()
+    ) {
+        val cleaned = rawText.trim().take(2000)
+        if (cleaned.isEmpty()) return
+        context.lipiDataStore.edit { mutable ->
+            mutable[Keys.PENDING_SHARED_SR_TEXT] = cleaned
+            mutable[Keys.PENDING_SHARED_SR_AT_MS] = nowMs
+        }
+    }
+
+    suspend fun consumePendingSharedSmartReplyText(
+        nowMs: Long = System.currentTimeMillis(),
+        maxAgeMs: Long = 300_000L
+    ): String? {
+        var result: String? = null
+        context.lipiDataStore.edit { mutable ->
+            val stored = mutable[Keys.PENDING_SHARED_SR_TEXT]?.trim().orEmpty()
+            val atMs = mutable[Keys.PENDING_SHARED_SR_AT_MS] ?: 0L
+            if (stored.isNotEmpty() && atMs > 0L && (nowMs - atMs) in 0L..maxAgeMs) {
+                result = stored
+            }
+            mutable[Keys.PENDING_SHARED_SR_TEXT] = ""
+            mutable[Keys.PENDING_SHARED_SR_AT_MS] = 0L
+        }
+        return result
     }
 
     private fun fromPreferences(prefs: Preferences): KeyboardPreferences {
@@ -323,7 +592,33 @@ class LipiPreferencesRepository(private val context: Context) {
             uvHistoryRetention = runCatching {
                 TranslationRetention.valueOf(prefs[Keys.UV_RETENTION] ?: "")
             }.getOrDefault(TranslationRetention.DELETE_AFTER_SESSION),
-            uvFloatingBubbleEnabled = prefs[Keys.UV_FLOATING_BUBBLE] ?: false
+            uvFloatingBubbleEnabled = prefs[Keys.UV_FLOATING_BUBBLE] ?: false,
+            voiceSilenceTimeoutSec = (prefs[Keys.VOICE_SILENCE_TIMEOUT_SEC] ?: 5).let { if (it < 5) 5 else it.coerceAtMost(30) },
+            voiceAutoStopEnabled = prefs[Keys.VOICE_AUTO_STOP_ENABLED] ?: true,
+            voiceLanguageOverride = prefs[Keys.VOICE_LANGUAGE_OVERRIDE]?.ifBlank { "AUTO" } ?: "AUTO",
+            performanceModeEnabled = prefs[Keys.PERFORMANCE_MODE_ENABLED] ?: false,
+            pendingSharedSmartReplyText = prefs[Keys.PENDING_SHARED_SR_TEXT].orEmpty(),
+            pendingSharedSmartReplyAtMs = prefs[Keys.PENDING_SHARED_SR_AT_MS] ?: 0L,
+            appLockEnabled = prefs[Keys.APP_LOCK_ENABLED] ?: false,
+            biometricUnlockEnabled = prefs[Keys.BIOMETRIC_UNLOCK_ENABLED] ?: false,
+            appLockPinHash = prefs[Keys.APP_LOCK_PIN_HASH].orEmpty(),
+            appLockPinSalt = prefs[Keys.APP_LOCK_PIN_SALT].orEmpty(),
+            appLockFailedAttempts = (prefs[Keys.APP_LOCK_FAILED_ATTEMPTS] ?: 0).coerceAtLeast(0),
+            appLockLockoutUntilMs = (prefs[Keys.APP_LOCK_LOCKOUT_UNTIL_MS] ?: 0L).coerceAtLeast(0L),
+            appLockLockoutUntilElapsedMs = (prefs[Keys.APP_LOCK_LOCKOUT_UNTIL_ELAPSED_MS] ?: 0L).coerceAtLeast(0L),
+            appLockLockoutBootCount = prefs[Keys.APP_LOCK_LOCKOUT_BOOT_COUNT] ?: -1,
+            showTypingSpeedMeter = prefs[Keys.SHOW_TYPING_SPEED_METER] ?: true,
+            voiceEnabled = prefs[Keys.VOICE_ENABLED] ?: true,
+            universalVoiceEnabled = prefs[Keys.UNIVERSAL_VOICE_ENABLED] ?: true,
+            ttsEnabled = prefs[Keys.TTS_ENABLED] ?: true,
+            smartReplyEnabled = prefs[Keys.SMART_REPLY_ENABLED] ?: true,
+            suggestionsEnabled = prefs[Keys.SUGGESTIONS_ENABLED] ?: true,
+            autocorrectEnabled = prefs[Keys.AUTOCORRECT_ENABLED] ?: true,
+            swipeTypingEnabled = prefs[Keys.SWIPE_TYPING_ENABLED] ?: true,
+            clipboardHistoryEnabled = prefs[Keys.CLIPBOARD_HISTORY_ENABLED] ?: true,
+            translationEnabled = prefs[Keys.TRANSLATION_ENABLED] ?: true,
+            cameraOcrEnabled = prefs[Keys.CAMERA_OCR_ENABLED] ?: true,
+            developerToolsEnabled = prefs[Keys.DEVELOPER_TOOLS_ENABLED] ?: true
         )
     }
 }

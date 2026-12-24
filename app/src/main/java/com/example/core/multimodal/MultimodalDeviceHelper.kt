@@ -34,11 +34,41 @@ import kotlin.math.max
 
 sealed interface VoiceUiState {
     data object Idle : VoiceUiState
+    data object Starting : VoiceUiState
     data object Listening : VoiceUiState
     data object Processing : VoiceUiState
     data class PartialResult(val text: String) : VoiceUiState
-    data class FinalResult(val text: String, val detectedCommand: VoiceCommand?) : VoiceUiState
+    data class FinalResult(
+        val text: String,
+        val detectedCommand: VoiceCommand?,
+        val rawCandidates: List<String> = emptyList()
+    ) : VoiceUiState
     data class Error(val message: String) : VoiceUiState
+}
+
+/**
+ * Single canonical mapping for user-facing voice status labels so the UI never
+ * shows "Listening..." before onReadyForSpeech() fires or when stopped/idle.
+ */
+fun voiceStatusLabel(state: VoiceUiState, isTtsSpeaking: Boolean): String {
+    if (isTtsSpeaking) return "Speaking..."
+    return when (state) {
+        is VoiceUiState.Idle,
+        is VoiceUiState.FinalResult -> "Speak Now"
+        is VoiceUiState.Starting -> "Starting mic..."
+        is VoiceUiState.Listening,
+        is VoiceUiState.PartialResult -> "Listening..."
+        is VoiceUiState.Processing -> "Processing..."
+        is VoiceUiState.Error -> state.message.ifBlank { "Voice error. Tap Speak Now to retry." }
+    }
+}
+
+enum class VoiceSessionPhase {
+    IDLE,
+    WAITING_FOR_SPEECH,
+    SPEAKING_DETECTED,
+    SILENCE_COUNTDOWN,
+    PROCESSING
 }
 
 sealed interface VoiceCommand {
@@ -65,7 +95,13 @@ sealed interface VoiceCommand {
     data object OpenClipboard : VoiceCommand
     data object OpenEmoji : VoiceCommand
     data object OpenTools : VoiceCommand
+    data object OpenMovieMode : VoiceCommand
+    data object OpenMeetingMode : VoiceCommand
+    data object SmartReply : VoiceCommand
+    data object WriteEmailReply : VoiceCommand
     data object StopListening : VoiceCommand
+    data object StopSpeaking : VoiceCommand
+    data class SetPreferredLanguage(val languageCode: String) : VoiceCommand
     data class VoiceRewrite(val tone: String, val payload: String) : VoiceCommand
     data class VoiceSearch(val query: String) : VoiceCommand
     data class TranslateText(val targetLanguage: String, val payload: String) : VoiceCommand
@@ -94,10 +130,77 @@ object VoicePipelineLog {
     }
 }
 
+/**
+ * Thread-safe command deduplication guard so repeated/rapid STT callbacks
+ * (e.g. saying "মিটিং মোড চালু করো" 2–3x quickly) execute only once within
+ * a short cooldown window instead of launching duplicate panels or AI requests.
+ */
+class VoiceCommandDispatcherGuard(
+    private val defaultCooldownMs: Long = DEFAULT_COOLDOWN_MS,
+    private val editCooldownMs: Long = EDIT_COOLDOWN_MS,
+    private val nowMsProvider: () -> Long = { System.currentTimeMillis() }
+) {
+    private var lastCommandKey: String? = null
+    private var lastExecutedAtMs: Long = 0L
+
+    @Synchronized
+    fun shouldExecute(command: VoiceCommand, nowMs: Long = nowMsProvider()): Boolean {
+        val key = commandKey(command)
+        val cooldown = when (command) {
+            is VoiceCommand.ClearText,
+            is VoiceCommand.DeleteWord,
+            is VoiceCommand.PasteText,
+            is VoiceCommand.CutText,
+            is VoiceCommand.InsertSpace,
+            is VoiceCommand.NewLine,
+            is VoiceCommand.MoveCursor -> editCooldownMs
+            else -> defaultCooldownMs
+        }
+        val prevKey = lastCommandKey
+        val elapsed = nowMs - lastExecutedAtMs
+        if (prevKey == key && elapsed in 0L until cooldown) {
+            VoicePipelineLog.record("DEDUP", "Skipped duplicate ${command::class.simpleName} (${elapsed}ms)")
+            return false
+        }
+        lastCommandKey = key
+        lastExecutedAtMs = nowMs
+        return true
+    }
+
+    @Synchronized
+    fun reset() {
+        lastCommandKey = null
+        lastExecutedAtMs = 0L
+    }
+
+    private fun commandKey(cmd: VoiceCommand): String = when (cmd) {
+        is VoiceCommand.SetPreferredLanguage -> "SetPreferredLanguage:${cmd.languageCode.lowercase()}"
+        is VoiceCommand.TranslateText -> "TranslateText:${cmd.targetLanguage.lowercase()}:${cmd.payload.trim().lowercase()}"
+        is VoiceCommand.VoiceRewrite -> "VoiceRewrite:${cmd.tone.lowercase()}:${cmd.payload.trim().lowercase()}"
+        is VoiceCommand.VoiceSearch -> "VoiceSearch:${cmd.query.lowercase()}"
+        is VoiceCommand.Calculate -> "Calculate:${cmd.expression}"
+        is VoiceCommand.MoveCursor -> "MoveCursor:${cmd.delta}"
+        else -> cmd::class.simpleName.orEmpty()
+    }
+
+    companion object {
+        const val DEFAULT_COOLDOWN_MS = 1_200L
+        const val EDIT_COOLDOWN_MS = 750L
+    }
+}
+
 object VoiceCommandParser {
 
     private val fillerPrefixRegex = Regex(
-        """^(?:hey\s+sayan|hi\s+sayan|ok\s+sayan|okay\s+sayan|অ্যাই\s+সা\u09DFান|হেই\s+সা\u09DFান|সা\u09DFান|um+|uh+|erm|please|plz|pls|প্লিজ|প্লিস|can\s+you|could\s+you|দ\u09DFা\s+করে|একটু|অনুগ্রহ\s+করে|আমার|আমি|এখন|আচ্ছা|ওকে|ভাই|মানে|ই\u09DFে)\s+""",
+        """^(?:hey\s+(?:sayan|shuvo)|hi\s+(?:sayan|shuvo)|ok\s+(?:sayan|shuvo)|okay\s+(?:sayan|shuvo)|অ্যাই\s+(?:সা\u09DFান|শুভ)|হেই\s+(?:সা\u09DFান|শুভ)|ওকে\s+(?:সা\u09DFান|শুভ)|সা\u09DFান|শুভ|হ্যালো|হেলো|আরে|শোনো|তাহলে|হুম+|um+|uh+|erm|please|plz|pls|প্লিজ|প্লিস|দ\u09DFা\s+করে|অনুগ্রহ\s+করে|ই\u09DFে|মানে)[,\s]+""",
+        RegexOption.IGNORE_CASE
+    )
+    private val fillerSuffixRegex = Regex(
+        """[,\s]+(?:please|plz|pls|bro|boss|প্লিজ|প্লিস|দাদা|আপা|স্যার|দ\u09DFা\s+করে)$""",
+        RegexOption.IGNORE_CASE
+    )
+    private val trailingSpokenPunctRegex = Regex(
+        """(?:\s+(?:full\s*stop|period|comma|question\s+mark|exclamation\s+mark|দাঁ[ড়]ি|দা[ড়]ি|ফুল\s*স্টপ|কমা|প্রশ্নবোধক\s+চিহ্ন|আশ্চর্যবোধক\s+চিহ্ন))+$""",
         RegexOption.IGNORE_CASE
     )
     private val stutterCollapseRegex = Regex(
@@ -111,7 +214,11 @@ object VoiceCommandParser {
     private val multiSpaceRegex = Regex("""\s+""")
     private val quotedUtteranceRegex = Regex("""^["'“”‘’].+["'“”‘’]$""")
     private val narrativeSentenceGuardRegex = Regex(
-        """(?:\b(?:i\s+want\s+to|i\s+need\s+to|i\s+will|i\s+used|i\s+tried|he\s+told|she\s+told|they\s+asked|told\s+me\s+to|asked\s+me\s+to|how\s+to|what\s+is|why\s+is|when\s+to|where\s+is|of\s+the\s+products|later|yesterday|tomorrow\s+morning|for\s+my\s+report)\b|আমি\s+চাই|কীভাবে|কিভাবে|কেন|বলেছিল)""",
+        """(?:\b(?:i\s+want\s+to|i\s+need\s+to|i\s+will|i\s+used|i\s+tried|i\s+was|thinking\s+(?:of|about)|talking\s+about|plan\s+to|going\s+to|he\s+told|she\s+told|they\s+asked|told\s+me\s+to|told\s+us|said\s+to|asked\s+me\s+to|how\s+to|what\s+is|why\s+is|when\s+to|where\s+is|of\s+the\s+products|later|yesterday|tomorrow\s+morning|for\s+my\s+report)\b|আমি\s+চাই|কীভাবে|কিভাবে|কেন|বলেছিল|বলছিলাম|ভাবছিলাম|ভাবছি|শুনেছিলাম|মনে\s+হয়|মনে\s+হয়|পরিকল্পনা|প্ল্যান|করার\s+কথা|নিয়ে\s+(?:একটা\s+)?কথা|নিয়ে\s+(?:একটা\s+)?কথা|নিয়ে\s+ভাব|নিয়ে\s+ভাব|নিয়ে\s+বল|নিয়ে\s+বল)""",
+        RegexOption.IGNORE_CASE
+    )
+    private val placeholderPayloadRegex = Regex(
+        """^(?:this|it|that|eta|eita|this\s+text|the\s+text|that\s+text|this\s+message|the\s+message|that\s+message|this\s+sentence|the\s+sentence|this\s+paragraph|the\s+paragraph|this\s+line|the\s+line|this\s+note|the\s+note|my\s+text|my\s+message|this\s+draft|the\s+draft|this\s+email|the\s+email|এটা|এই\s+লেখা(?:টা)?|এই\s+মেসেজ(?:টা)?|এই\s+ইমেইল(?:টা)?|এই\s+প্যারাগ্রাফ(?:টা)?|এই\s+লাইন(?:টা)?|এই\s+কথা(?:টা)?)$""",
         RegexOption.IGNORE_CASE
     )
     private val banglaDigitToAscii = mapOf(
@@ -126,9 +233,15 @@ object VoiceCommandParser {
             }
         }
 
+    private fun sanitizeOptionalPayload(rawPayload: String): String {
+        val trimmed = rawPayload.trim()
+        return if (trimmed.isEmpty() || placeholderPayloadRegex.matches(trimmed)) "" else trimmed
+    }
+
     /**
-     * Normalizes Android STT Unicode inconsistencies:
+     * Normalizes Android STT Unicode & orthographic inconsistencies:
      * - Standardizes decomposed Bengali nukta letters (য়/ড়/ঢ়) to precomposed (য়/ড়/ঢ়)
+     * - Normalizes common Google STT Bengali spellings (কীবোর্ড -> কিবোর্ড, ই-মেইল -> ইমেইল)
      * - Strips invisible ZWJ/ZWNJ inside command matching
      * - Collapses duplicate spaces
      */
@@ -137,20 +250,65 @@ object VoiceCommandParser {
             .replace("\u09AF\u09BC", "\u09DF") // য় -> য়
             .replace("\u09A1\u09BC", "\u09DC") // ড় -> ড়
             .replace("\u09A2\u09BC", "\u09DD") // ঢ় -> ঢ়
+            .replace("\u091C\u093C", "\u095B") // ज + nukta -> ज़
+            .replace("\u0921\u093C", "\u095C") // ड + nukta -> ड़
+            .replace("\u0922\u093C", "\u095D") // ढ + nukta -> ढ़
+            .replace("\u092B\u093C", "\u095E") // फ + nukta -> फ़
+            .replace("\u0915\u093C", "\u0958") // क + nukta -> क़
+            .replace("\u0916\u093C", "\u0959") // ख + nukta -> ख़
+            .replace("\u0917\u093C", "\u095A") // ग + nukta -> ग़
+            .replace("কীবোর্ড", "কিবোর্ড")
+            .replace("ই-মেইল", "ইমেইল")
+            .replace("ক্লিয়ার", "ক্লিয়ার")
             .replace("\u200C", "")
             .replace("\u200D", "")
             .replace(multiSpaceRegex, " ")
             .trim()
     }
 
+    /**
+     * Determines whether a recognized VoiceCommand must preempt an active
+     * Universal Voice / Movie / Meeting translation session instead of being
+     * treated as spoken transcript text to translate.
+     */
+    fun shouldCommandOverrideUniversalVoice(command: VoiceCommand?): Boolean = when (command) {
+        is VoiceCommand.StopListening,
+        is VoiceCommand.StopSpeaking,
+        is VoiceCommand.OpenMeetingMode,
+        is VoiceCommand.OpenMovieMode,
+        is VoiceCommand.SwitchBangla,
+        is VoiceCommand.SwitchEnglish,
+        is VoiceCommand.SwitchHindi,
+        is VoiceCommand.SwitchArabic,
+        is VoiceCommand.SetPreferredLanguage,
+        is VoiceCommand.CloseKeyboard,
+        is VoiceCommand.OpenKeyboard,
+        is VoiceCommand.EnableIncognito,
+        is VoiceCommand.OpenCalculator,
+        is VoiceCommand.OpenClipboard,
+        is VoiceCommand.OpenEmoji,
+        is VoiceCommand.OpenTools -> true
+        else -> false
+    }
+
     private fun stripFillers(raw: String): String {
         var cur = raw.trim()
-        repeat(4) {
+        for (i in 0 until 4) {
             val next = cur.replaceFirst(fillerPrefixRegex, "").trim()
-            if (next == cur) return cur
+            if (next == cur) break
+            cur = next
+        }
+        for (i in 0 until 3) {
+            val next = cur.replaceFirst(fillerSuffixRegex, "").trim()
+            if (next == cur) break
             cur = next
         }
         return cur
+    }
+
+    internal fun stripTrailingSpokenPunctuation(raw: String): String {
+        val noPunct = normalizeForMatch(raw).replace(trailingPunctRegex, "").trim()
+        return noPunct.replaceFirst(trailingSpokenPunctRegex, "").replace(trailingPunctRegex, "").trim()
     }
 
     private fun stripTrailingPunctuation(raw: String): String =
@@ -199,44 +357,145 @@ object VoiceCommandParser {
         // Quoted phrases or obvious narrative/question sentences are dictation, never commands.
         if (quotedUtteranceRegex.matches(rawNorm)) return null
 
-        val fillerStripped = stripFillers(rawNorm)
+        val noTrailingSpoken = stripTrailingSpokenPunctuation(rawNorm)
+        val fillerStripped = stripFillers(noTrailingSpoken.ifEmpty { rawNorm })
         if (fillerStripped.isEmpty()) return null
-        val trimmed = collapseImmediateCommandStutter(stripTrailingPunctuation(fillerStripped))
+        val trimmed = collapseImmediateCommandStutter(stripTrailingPunctuation(stripFillers(stripTrailingSpokenPunctuation(fillerStripped))))
         if (trimmed.isEmpty()) return null
         val lower = trimmed.lowercase()
         val isNarrativeOrQuestion = rawNorm.endsWith("?") ||
             narrativeSentenceGuardRegex.containsMatchIn(lower)
 
-        // 1. Stop listening / close mic (EN + Bangla + Banglish mixed)
+        val wordCount = lower.split(multiSpaceRegex).count { it.isNotBlank() }
+
+        // 1. Stop speaking / TTS (check BEFORE StopListening so "Speak বন্ধ করো" stops speech cleanly)
+        val stopSpeakingRegex = Regex(
+            """^(?:speak|speaking|tts|read|reading|স্পিক|টিটিএস|পড়া|বলা|কথা|কথা\s+বলা|kotha)\s+(?:বন্ধ|অফ|থামাও|থামান|থামা|off|stop|bondho|thamao|thaman)(?:\s+(?:করো|কর|করুন|করে\s+দাও|koro|kor|korun|kore\s+dao))?$|^stop\s+(?:speaking|tts|talking|reading)$"""
+        )
+        if (!isNarrativeOrQuestion && wordCount <= 5 && (
+                lower in setOf(
+                    "stop speaking", "stop tts", "tts off", "speak off", "speak bondho",
+                    "speak bondho koro", "speak বন্ধ করো", "speak বন্ধ কর", "speak বন্ধ করুন",
+                    "স্পিক বন্ধ করো", "স্পিক অফ করো", "পড়া বন্ধ করো", "বলা বন্ধ করো",
+                    "কথা থামাও", "কথা থামান", "কথা বন্ধ করো", "kotha thamao", "kotha bondho koro",
+                    "চুপ করো", "চুপ থাকো"
+                ) || stopSpeakingRegex.matches(lower)
+            )
+        ) {
+            return VoiceCommand.StopSpeaking
+        }
+
+        // 1b. Stop listening / close mic (EN + Bangla + Banglish mixed — strictly anchored, never substring in long dictation)
+        val stopAnchoredRegex = Regex(
+            """^(?:মাইক|ভ[য়ে]স|ভয়েস|voice|mic|listening)(?:টা)?\s+(?:বন্ধ|অফ|off|bondho)(?:\s+(?:করো|কর|করুন|করে\s+দাও|koro|kor|korun|kore\s+dao))?$|^শোনা\s+বন্ধ(?:\s+(?:করো|কর|করুন))?$|^আর\s+(?:শুনবে|শুনো)\s+না$|^শুনবে\s+না\s+আর$"""
+        )
         if (lower in setOf(
                 "stop", "stop now", "stop listening", "stop mic", "turn off mic", "turn off voice",
                 "turn voice off", "voice off", "voice off koro", "voice off kor", "close voice",
-                "cancel voice", "mic off", "mic off koro", "mic bondho koro", "mic bondho",
+                "cancel", "cancel voice", "mic off", "mic off koro", "mic bondho koro", "mic bondho",
                 "voice bondho koro", "voice bondho", "listening bondho koro", "listening bondho",
                 "stop voice", "end voice", "quiet",
-                "থামো", "থামুন", "বন্ধ করো", "বন্ধ কর", "বন্ধ করুন", "বন্ধ করে দাও",
-                "ভয়েস বন্ধ করো", "ভয়েস বন্ধ কর", "ভয়েস বন্ধ", "ভয়েস অফ করো", "ভয়েস অফ",
-                "মাইক বন্ধ করো", "মাইক অফ করো", "মাইক বন্ধ",
-                "listening বন্ধ করো", "voice বন্ধ করো", "আর শুনবে না", "আর শুনো না"
-            ) || (!isNarrativeOrQuestion && (
-                lower.contains("মাইক বন্ধ") || lower.contains("শোনা বন্ধ") ||
-                lower.contains("listening বন্ধ") || lower.contains("ভয়েস বন্ধ") ||
-                lower.contains("ভয়েস অফ") || lower.contains("voice বন্ধ") ||
-                lower.contains("voice bondho") || lower.contains("mic bondho") ||
-                lower.contains("voice off koro") || lower.contains("turn voice off") ||
-                lower.contains("turn off voice") || lower.contains("listening bondho") ||
-                lower.contains("আর শুনবে না") || lower.contains("আর শুনো না") ||
-                lower.contains("শুনবে না আর")
-            ))
+                "থামো", "থামুন", "বাতিল", "বাতিল করো", "ক্যান্সেল", "বন্ধ করো", "বন্ধ কর", "বন্ধ করুন", "বন্ধ করে দাও",
+                "ভয়েস বন্ধ করো", "ভয়েস বন্ধ কর", "ভয়েস বন্ধ", "ভয়েস অফ করো", "ভয়েস অফ", "ভয়েসটা বন্ধ কর", "ভয়েসটা বন্ধ করো",
+                "মাইক বন্ধ করো", "মাইক অফ করো", "মাইক বন্ধ", "মাইকটা বন্ধ কর", "মাইকটা বন্ধ করো",
+                "listening বন্ধ করো", "voice বন্ধ করো", "শোনা বন্ধ করো", "শোনা বন্ধ কর", "আর শুনবে না", "আর শুনো না"
+            ) || (!isNarrativeOrQuestion && wordCount <= 4 && stopAnchoredRegex.matches(lower))
         ) {
             return VoiceCommand.StopListening
         }
 
+        // 1c. Hindi Devanagari & Arabic script canonical voice commands
+        if (!isNarrativeOrQuestion && wordCount <= 7) {
+            val hiArMatch: VoiceCommand? = when {
+                // Hindi StopListening / StopSpeaking
+                trimmed in setOf(
+                    "बोलना बंद करो", "सुनना बंद करो", "माइक बंद करो", "माइक बंद", "वॉइस बंद करो",
+                    "आवा\u095B बंद करो", "आवाज बंद करो", "आवा\u095B रोको", "आवाज रोको", "आवा\u095B रोक दो", "आवाज रोक दो",
+                    "रुक जाओ", "रुको", "बंद करो", "रद्द करो"
+                ) -> VoiceCommand.StopListening
+                trimmed in setOf("प\u095Dना बंद करो", "पढना बंद करो", "चुप रहो", "बोलना रोको", "टीटीएस बंद करो") -> VoiceCommand.StopSpeaking
+                // Hindi Edit & Tools
+                trimmed in setOf("सब मिटा दो", "सब साफ करो", "सब हटा दो", "क्लियर करो") -> VoiceCommand.ClearText
+                trimmed in setOf("सब चुनो", "सब सेलेक्ट करो", "सब सिलेक्ट करो", "सारा टेक्स्ट चुनो") -> VoiceCommand.SelectAll
+                trimmed in setOf("पिछला शब्द मिटाओ", "आखिरी शब्द मिटाओ", "एक शब्द मिटाओ") -> VoiceCommand.DeleteWord
+                trimmed in setOf("कॉपी करो", "कॉपी") -> VoiceCommand.CopyText
+                trimmed in setOf("कट करो", "कट") -> VoiceCommand.CutText
+                trimmed in setOf("पेस्ट करो", "पेस्ट") -> VoiceCommand.PasteText
+                trimmed in setOf("अनडू करो", "वापस जाओ") -> VoiceCommand.UndoAction
+                trimmed in setOf("रीडू करो") -> VoiceCommand.RedoAction
+                trimmed in setOf("नई लाइन", "अगली लाइन", "एंटर") -> VoiceCommand.NewLine
+                trimmed in setOf("कीबोर्ड खोलो", "कीबोर्ड ओपन करो") -> VoiceCommand.OpenKeyboard
+                trimmed in setOf("कीबोर्ड बंद करो", "कीबोर्ड छुपाओ") -> VoiceCommand.CloseKeyboard
+                trimmed in setOf("माइक चालू करो", "वॉइस चालू करो", "सुनो") -> VoiceCommand.StartVoice
+                trimmed in setOf("कैलकुलेटर खोलो", "कैलकुलेटर") -> VoiceCommand.OpenCalculator
+                trimmed in setOf("क्लिपबोर्ड खोलो", "क्लिपबोर्ड") -> VoiceCommand.OpenClipboard
+                trimmed in setOf("इमोजी खोलो", "इमोजी") -> VoiceCommand.OpenEmoji
+                trimmed in setOf("मीटिंग मोड चालू करो", "मीटिंग मोड खोलो", "मीटिंग शुरू करो", "मीटिंग ट्रांसलेट करो") -> VoiceCommand.OpenMeetingMode
+                trimmed in setOf("मूवी मोड चालू करो", "मूवी ट्रांसलेट करो", "वीडियो ट्रांसलेट करो", "मूवी अनुवाद करो") -> VoiceCommand.OpenMovieMode
+                trimmed in setOf("हिंदी में टाइप करो", "हिंदी कीबोर्ड चालू करो", "हिंदी कीबोर्ड करो", "हिंदी करो") -> VoiceCommand.SwitchHindi
+                trimmed in setOf("अंग्रेजी में टाइप करो", "इंग्लिश में टाइप करो", "अंग्रेजी कीबोर्ड करो", "इंग्लिश करो") -> VoiceCommand.SwitchEnglish
+                trimmed in setOf("बंगाली में टाइप करो", "बांग्ला में टाइप करो", "बांग्ला करो") -> VoiceCommand.SwitchBangla
+                trimmed in setOf("अरबी में टाइप करो", "अरबी कीबोर्ड करो", "अरबी करो") -> VoiceCommand.SwitchArabic
+                trimmed in setOf("ईमेल का जवाब लिखो", "ईमेल रिप्लाई लिखो") -> VoiceCommand.WriteEmailReply
+                trimmed in setOf("रिप्लाई दो", "स्मार्ट रिप्लाई", "जवाब दो") -> VoiceCommand.SmartReply
+                trimmed in setOf("अंग्रेजी में अनुवाद करो", "इंग्लिश में अनुवाद करो") -> VoiceCommand.TranslateText("English", "")
+                trimmed in setOf("हिंदी में अनुवाद करो") -> VoiceCommand.TranslateText("Hindi", "")
+                trimmed in setOf("बांग्ला में अनुवाद करो", "बंगाली में अनुवाद करो") -> VoiceCommand.TranslateText("Bangla", "")
+                trimmed in setOf("अरबी में अनुवाद करो") -> VoiceCommand.TranslateText("Arabic", "")
+                trimmed in setOf("प्रोफेशनल बनाओ", "फॉर्मल बनाओ") -> VoiceCommand.VoiceRewrite("Professional", "")
+                trimmed in setOf("व्याकरण ठीक करो", "सही करो") -> VoiceCommand.VoiceRewrite("Grammar & Spelling", "")
+                // Arabic StopListening / StopSpeaking
+                trimmed in setOf(
+                    "توقف عن الاستماع", "أوقف الميكروفون", "اوقف الميكروفون",
+                    "أوقف الصوت", "اوقف الصوت", "وقف الصوت", "إيقاف الصوت", "ايقاف الصوت",
+                    "أغلق الصوت", "اغلق الصوت", "توقف", "إلغاء", "الغاء"
+                ) -> VoiceCommand.StopListening
+                trimmed in setOf("توقف عن الكلام", "اسكت", "أوقف القراءة", "اوقف القراءة") -> VoiceCommand.StopSpeaking
+                // Arabic Edit & Tools
+                trimmed in setOf("امسح الكل", "احذف الكل", "مسح الكل") -> VoiceCommand.ClearText
+                trimmed in setOf("حدد الكل", "تحديد الكل") -> VoiceCommand.SelectAll
+                trimmed in setOf("احذف الكلمة", "احذف آخر كلمة", "امسح الكلمة") -> VoiceCommand.DeleteWord
+                trimmed in setOf("انسخ", "نسخ") -> VoiceCommand.CopyText
+                trimmed in setOf("قص") -> VoiceCommand.CutText
+                trimmed in setOf("الصق", "لصق") -> VoiceCommand.PasteText
+                trimmed in setOf("تراجع") -> VoiceCommand.UndoAction
+                trimmed in setOf("إعادة", "اعادة") -> VoiceCommand.RedoAction
+                trimmed in setOf("سطر جديد", "ادخل", "إنتر") -> VoiceCommand.NewLine
+                trimmed in setOf("افتح لوحة المفاتيح", "افتح الكيبورد") -> VoiceCommand.OpenKeyboard
+                trimmed in setOf("أغلق لوحة المفاتيح", "اغلق الكيبورد", "أخفِ لوحة المفاتيح") -> VoiceCommand.CloseKeyboard
+                trimmed in setOf("شغل الميكروفون", "ابدأ الاستماع", "افتح الصوت") -> VoiceCommand.StartVoice
+                trimmed in setOf("افتح الآلة الحاسبة", "الحاسبة") -> VoiceCommand.OpenCalculator
+                trimmed in setOf("افتح الحافظة", "الحافظة") -> VoiceCommand.OpenClipboard
+                trimmed in setOf("افتح الإيموجي", "ايموجي") -> VoiceCommand.OpenEmoji
+                trimmed in setOf("افتح وضع الاجتماع", "شغل وضع الاجتماع", "ابدأ الاجتماع", "ترجم الاجتماع") -> VoiceCommand.OpenMeetingMode
+                trimmed in setOf("افتح وضع الفيلم", "ترجم الفيلم", "ترجم الفيديو") -> VoiceCommand.OpenMovieMode
+                trimmed in setOf("اكتب بالعربي", "اكتب بالعربية", "حول للعربي", "لوحة مفاتيح عربية") -> VoiceCommand.SwitchArabic
+                trimmed in setOf("اكتب بالإنجليزي", "اكتب بالانجليزي", "حول للإنجليزي", "حول للانجليزي") -> VoiceCommand.SwitchEnglish
+                trimmed in setOf("اكتب بالبنغالية", "حول للبنغالية") -> VoiceCommand.SwitchBangla
+                trimmed in setOf("اكتب بالهندية", "حول للهندية") -> VoiceCommand.SwitchHindi
+                trimmed in setOf("رد على الإيميل", "اكتب رد على الإيميل") -> VoiceCommand.WriteEmailReply
+                trimmed in setOf("اقترح ردا", "رد ذكي", "اكتب ردا") -> VoiceCommand.SmartReply
+                trimmed in setOf("ترجم للإنجليزية", "ترجم للانجليزية", "ترجم إلى الإنجليزية") -> VoiceCommand.TranslateText("English", "")
+                trimmed in setOf("ترجم للعربية", "ترجم إلى العربية") -> VoiceCommand.TranslateText("Arabic", "")
+                trimmed in setOf("ترجم للبنغالية", "ترجم إلى البنغالية") -> VoiceCommand.TranslateText("Bangla", "")
+                trimmed in setOf("ترجم للهندية", "ترجم إلى الهندية") -> VoiceCommand.TranslateText("Hindi", "")
+                trimmed in setOf("اجعله احترافيا", "صغه بشكل رسمي") -> VoiceCommand.VoiceRewrite("Professional", "")
+                trimmed in setOf("صحح القواعد", "صحح الإملاء") -> VoiceCommand.VoiceRewrite("Grammar & Spelling", "")
+                else -> null
+            }
+            if (hiArMatch != null) return hiArMatch
+        }
+
         // Prevent accidental command firing inside normal dictation sentences
+        val isTranslateOrRewriteNarrative = (lower.startsWith("translate ") || lower.startsWith("rewrite ")) &&
+            Regex("""^(?:translate|rewrite)\s+(?:is|was|were|are|did|does|why|how|what|when|where|feature|mode|engine)\b""").containsMatchIn(lower)
         if (isNarrativeOrQuestion && !lower.startsWith("calculate ") && !lower.startsWith("calc ") &&
             !lower.startsWith("হিসাব ") && !lower.startsWith("hisab ") &&
-            !lower.startsWith("translate ") && !lower.startsWith("rewrite ")
+            (isTranslateOrRewriteNarrative || (!lower.startsWith("translate ") && !lower.startsWith("rewrite ")))
         ) {
+            return null
+        }
+        if (isTranslateOrRewriteNarrative || (rawNorm.endsWith("?") && (lower.startsWith("translate ") || lower.startsWith("rewrite ")))) {
             return null
         }
 
@@ -253,10 +512,8 @@ object VoiceCommandParser {
         )
         if (lower in deleteWordExact ||
             (Regex("""^(?:delete|remove|del)\s+(?:the\s+)?(?:previous|last)\s+word$""").matches(lower)) ||
-            (lower.length <= 42 && (lower.contains("আগের শব্দ") || lower.contains("শেষের কথা") ||
-                lower.contains("শেষের শব্দ") || lower.contains("আগের কথা") ||
-                lower.contains("ager word") || lower.contains("last word")) &&
-                (lower.contains("মুছে") || lower.contains("ডিলিট") || lower.contains("delete") || lower.contains("del")))
+            (!isNarrativeOrQuestion && wordCount <= 5 && lower.length <= 42 &&
+                Regex("""^(?:আগের\s+শব্দ(?:টা)?|শেষের\s+কথা(?:টা)?|শেষের\s+শব্দ(?:টা)?|শেষ\s+শব্দ|আগের\s+কথা(?:টা)?|একটা\s+শব্দ|ager\s+word(?:\s+ta)?|last\s+word(?:\s+ta)?)\s+(?:মুছে\s+দাও|মুছে\s+ফেলো|ডিলিট\s+করো|ডিলিট\s+কর|delete\s+koro|del\s+koro|muche\s+dao)$""").matches(lower))
         ) {
             return VoiceCommand.DeleteWord
         }
@@ -272,8 +529,8 @@ object VoiceCommandParser {
             "সবগুলো নির্বাচন করো", "সব নির্বাচন করো", "সব টেক্সট সিলেক্ট করো"
         )
         if (lower in selectAllExact ||
-            (lower.length <= 40 && Regex("""^(?:sob|shob)\s+(?:text|lekha|kichu)?\s*(?:select|silect)\s*(?:koro|kor|korun|kore\s+dao)?$""").matches(lower)) ||
-            (lower.length <= 40 && (lower.contains("সব") && (lower.contains("সিলেক্ট") || lower.contains("নির্বাচন"))))
+            (!isNarrativeOrQuestion && wordCount <= 5 && lower.length <= 40 && Regex("""^(?:sob|shob)\s+(?:text|lekha|kichu)?\s*(?:select|silect)\s*(?:koro|kor|korun|kore\s+dao)?$""").matches(lower)) ||
+            (!isNarrativeOrQuestion && wordCount <= 5 && lower.length <= 40 && Regex("""^(?:সব|সবগুলো|সবকিছু)(?:\s+(?:লেখা|টেক্সট))?\s+(?:সিলেক্ট|নির্বাচন)\s+(?:করো|কর|করুন|করে\s+দাও)$""").matches(lower))
         ) {
             return VoiceCommand.SelectAll
         }
@@ -365,18 +622,21 @@ object VoiceCommandParser {
             return VoiceCommand.OpenCalculator
         }
         if ((lower.contains("clipboard") || lower.contains("ক্লিপবোর্ড")) &&
+            hasNoPurchaseOrNarrativeWords &&
             (hasOpenVerb || lower == "clipboard" || lower == "ক্লিপবোর্ড") &&
             lower.length <= 45
         ) {
             return VoiceCommand.OpenClipboard
         }
         if ((lower.contains("emoji") || lower.contains("sticker") || lower.contains("ইমোজি")) &&
+            hasNoPurchaseOrNarrativeWords &&
             (hasOpenVerb || lower == "emoji" || lower == "ইমোজি") &&
             lower.length <= 45
         ) {
             return VoiceCommand.OpenEmoji
         }
         if ((lower.contains("tools") || lower.contains("টুলস") || lower.contains("keyboard settings")) &&
+            hasNoPurchaseOrNarrativeWords &&
             (hasOpenVerb || lower == "tools" || lower == "keyboard settings") &&
             lower.length <= 48
         ) {
@@ -385,7 +645,8 @@ object VoiceCommandParser {
         if (lower in setOf(
                 "open", "open keyboard", "keyboard open", "keyboard kholo", "keyboard khulo", "keyboard khulen",
                 "keyboard ta kholo", "keyboard ta khulo", "keyboard ta khulen", "keyboard ta open koro",
-                "কিবোর্ড খুলো", "কিবোর্ড খোলো", "কিবোর্ড খুলেন", "কিবোর্ড খুলে দাও", "কিবোর্ড ওপেন করো", "খুলো", "খুলেন"
+                "কিবোর্ড খুলো", "কিবোর্ড খোলো", "কিবোর্ড খুলেন", "কিবোর্ড খুলে দাও", "কিবোর্ড ওপেন করো",
+                "কিবোর্ডটা খোলো", "কিবোর্ডটা খুলো", "কিবোর্ডটা ওপেন করো", "খুলো", "খুলেন"
             )
         ) {
             return VoiceCommand.OpenKeyboard
@@ -393,18 +654,94 @@ object VoiceCommandParser {
         if (lower in setOf(
                 "close keyboard", "hide keyboard", "dismiss keyboard", "keyboard close", "keyboard hide",
                 "keyboard bondho koro", "keyboard bondho", "keyboard ta bondho koro", "keyboard namaw",
-                "কিবোর্ড বন্ধ করো", "কিবোর্ড বন্ধ", "কিবোর্ড লুকাও", "কিবোর্ড হাইড করো"
+                "কিবোর্ড বন্ধ করো", "কিবোর্ড বন্ধ", "কিবোর্ডটা বন্ধ করো", "কিবোর্ডটা বন্ধ কর",
+                "কিবোর্ড লুকাও", "কিবোর্ড হাইড করো", "কিবোর্ড হাইড কর"
             )
         ) {
             return VoiceCommand.CloseKeyboard
         }
         if (lower in setOf(
                 "voice on", "turn on voice", "turn voice on", "mic on", "turn on mic", "start voice",
-                "start listening", "voice chalu koro", "mic chalu koro", "voice on koro",
-                "ভয়েস চালু করো", "ভয়েস অন করো", "মাইক চালু করো", "মাইক অন করো"
+                "start listening", "listen", "listen again", "voice chalu koro", "mic chalu koro",
+                "mic chalu kor", "voice on koro", "voice on kor",
+                "abar shuno", "abar shono", "আবার শুনো", "আবার শোনো", "আবার শোন",
+                "ভয়েস চালু করো", "ভয়েসটা চালু করো", "ভয়েস অন করো", "ভয়েস অন কর",
+                "মাইক চালু করো", "মাইক অন করো", "মাইক অন কর", "মাইকটা অন করো", "মাইকটা অন কর"
             )
         ) {
             return VoiceCommand.StartVoice
+        }
+        // Meeting mode launch
+        if (!isNarrativeOrQuestion && wordCount <= 7 && (
+                lower in setOf(
+                    "meeting mode", "open meeting mode", "start meeting mode", "start meeting",
+                    "meeting mode on", "meeting on", "turn on meeting mode", "turn on the meeting mode",
+                    "start the meeting mode", "meeting mode chalu koro", "meeting chalu koro",
+                    "meeting translate", "meeting translate koro",
+                    "meeting mode চালু করো", "meeting mode চালু কর", "meeting mode খোলো", "meeting mode অন করো", "meeting mode অন কর",
+                    "meeting translate করো", "meeting translate কর", "meeting translation চালু করো",
+                    "মিটিং মোড চালু করো", "মিটিং মোড চালু কর", "মিটিং মোড খোলো", "মিটিং মোড অন করো", "মিটিং মোড অন কর",
+                    "মিটিং শুরু করো", "মিটিং শুরু কর", "মিটিং মোড শুরু করো",
+                    "মিটিং ট্রান্সলেট করো", "মিটিং অনুবাদ করো", "মিটিং চালু করো", "মিটিং চালু কর",
+                    "মিটিংটা চালু করো", "মিটিংটা চালু কর", "মিটিংটা অন কর", "মিটিংটা অন করো"
+                ) || Regex("""^(?:এই\s+)?(?:meeting|মিটিং)(?:টা)?(?:\s+(?:mode|মোড|translate|ট্রান্সলেট|translation|অনুবাদ))?\s+(?:চালু|শুরু|অন|ওপেন|খোলো|খুলো|করো|কর|করুন|chalu|on|open|start|koro|kor)(?:\s+(?:করো|কর|করুন|koro|kor))?$""").matches(lower)
+            )
+        ) {
+            return VoiceCommand.OpenMeetingMode
+        }
+        // Movie / Video mode launch & translate
+        if (!isNarrativeOrQuestion && wordCount <= 7 && (
+                lower in setOf(
+                    "movie mode", "open movie mode", "start movie mode", "start the movie mode",
+                    "video mode", "open video mode", "turn on movie mode", "turn on the movie mode",
+                    "movie mode on", "movie mode chalu koro", "video mode chalu koro",
+                    "movie translate", "movie translate koro", "video translate", "video translate koro",
+                    "translate movie", "translate the movie", "translate this movie", "translate video", "translate the video",
+                    "movie translation চালু করো", "movie mode চালু করো", "movie mode চালু কর", "movie mode খোলো", "movie mode অন করো",
+                    "movie translate করো", "movie translate কর", "video translate করো", "video translate কর",
+                    "video mode চালু করো", "মুভি মোড চালু করো", "মুভি মোড অন করো", "মুভি মোড খোলো",
+                    "মুভি ট্রান্সলেট করো", "মুভি ট্রান্সলেট শুরু করো", "মুভি শুরু করো",
+                    "মুভি অনুবাদ করো", "মুভিটা অনুবাদ করো", "ভিডিও মোড চালু করো", "ভিডিও মোড অন করো",
+                    "ভিডিও মোড খোলো", "ভিডিও ট্রান্সলেট করো", "ভিডিও অনুবাদ করো", "ভিডিওটা অনুবাদ করো",
+                    "এই মুভিটা বাংলা\u09DF করে দাও", "মুভিটা বাংলা\u09DF করে দাও", "এই মুভিটা অনুবাদ করো",
+                    "এই মুভিটা ট্রান্সলেট করো", "এই ভিডিওটা বাংলা\u09DF করে দাও", "মুভিটা ট্রান্সলেট করো"
+                ) || Regex("""^(?:এই\s+)?(?:movie|video|মুভি|ভিডিও)(?:টা)?(?:\s+(?:mode|মোড|translate|ট্রান্সলেট|translation|অনুবাদ|বাংলা\u09DF|বাংলাতে|ইংরেজিতে))?\s+(?:চালু|শুরু|অন|ওপেন|খোলো|করে\s+দাও|করো|কর|করুন|chalu|on|open|start|koro|kor)(?:\s+(?:করো|কর|করুন|koro|kor))?$""").matches(lower)
+            )
+        ) {
+            return VoiceCommand.OpenMovieMode
+        }
+        // Email reply drafting (check BEFORE generic message SmartReply)
+        if (!isNarrativeOrQuestion && wordCount <= 8 && lower.length <= 64 && (
+                lower in setOf(
+                    "email reply", "write email reply", "write an email reply", "reply to this email",
+                    "reply to the email", "draft email reply", "reply email", "email er uttor likhe dao", "email er reply dao",
+                    "ei email er uttor likhe dao", "ei email er reply dao", "ei email er reply likho", "ei mail er reply likho",
+                    "এই email-এর উত্তর লিখে দাও", "এই email এর উত্তর লিখে দাও", "এই ইমেইলের উত্তর লিখে দাও",
+                    "এই ইমেইলের রিপ্লাই দাও", "ইমেইলের উত্তর লিখে দাও", "ইমেইলের রিপ্লাই দাও",
+                    "এই email-এর একটা reply দাও", "এই email-এর reply দাও", "এই email-এর reply লিখো",
+                    "এই email-এর reply লেখো", "এই ইমেইলের রিপ্লাই লিখো",
+                    "এই মেইলটার রিপ্লাই বানিয়ে দাও", "এই মেইলটার রিপ্লাই লিখে দাও", "এই মেইলটার রিপ্লাই লিখো"
+                ) || Regex("""^(?:এই\s+)?(?:email|mail|ইমেইল|মেইল)(?:টা|টার|ের|-?এর|\s+এর)(?:\s+এর)?\s+(?:একটা\s+)?(?:উত্তর|রিপ্লাই|reply)\s+(?:লিখে\s+দাও|বানিয়ে\s+দাও|বানিয়ে\s+দাও|তৈরি\s+করো|তৈরি\s+কর|লিখো|লেখো|লিখ|লেখ|দাও)$""").matches(lower)
+            )
+        ) {
+            return VoiceCommand.WriteEmailReply
+        }
+        // SMS / Message smart reply
+        if (!isNarrativeOrQuestion && wordCount <= 8 && lower.length <= 64 && (
+                lower in setOf(
+                    "smart reply", "suggest reply", "reply to this message", "reply to the message", "reply message",
+                    "message reply", "give me a reply", "suggest a reply",
+                    "ei message er reply dao", "ei message er reply likho", "ei message er ekta reply dao",
+                    "message er reply dao", "message er reply likho",
+                    "এই message-এর একটা reply দাও", "এই message এর একটা reply দাও", "এই message-এর reply দাও",
+                    "এই message-এর reply লিখো", "এই message-এর reply লেখো", "এই message এর reply লিখো",
+                    "এই মেসেজের একটা রিপ্লাই দাও", "এই মেসেজের রিপ্লাই দাও", "এই মেসেজের রিপ্লাই লিখো",
+                    "এই মেসেজটার একটা উত্তর লিখে দাও", "এই মেসেজটার রিপ্লাই লিখে দাও", "এই মেসেজটার রিপ্লাই দাও",
+                    "এই মেসেজের উত্তর দাও", "মেসেজের রিপ্লাই দাও", "মেসেজের উত্তর দাও", "একটা রিপ্লাই দাও"
+                ) || Regex("""^(?:এই\s+)?(?:message|msg|মেসেজ)(?:টা|টার|ের|-?এর|\s+এর)(?:\s+এর)?\s+(?:একটা\s+)?(?:উত্তর|রিপ্লাই|reply)\s+(?:লিখে\s+দাও|বানিয়ে\s+দাও|বানিয়ে\s+দাও|তৈরি\s+করো|তৈরি\s+কর|লিখো|লেখো|লিখ|লেখ|দাও)$""").matches(lower)
+            )
+        ) {
+            return VoiceCommand.SmartReply
         }
 
         // 7. Clear ALL text (strict — never fires on "আগের শব্দটা মুছে দাও" or narrative dictation)
@@ -412,36 +749,85 @@ object VoiceCommandParser {
             "clear", "clear text", "clear all", "delete all", "clear everything", "erase all",
             "clear koro", "clear kore dao", "sob muche dao", "sob lekha muche dao", "sob text muche dao",
             "shob muche dao", "shob lekha muche dao",
-            "সব মুছে দাও", "সব লেখা মুছে দাও", "সবকিছু মুছে দাও", "ক্লিয়ার করো", "ক্লিয়ার কর", "মুছে দাও"
+            "সব মুছে দাও", "সব লেখা মুছে দাও", "সবকিছু মুছে দাও", "ক্লিয়ার করো", "ক্লিয়ার কর"
         )
         if (lower in clearAllExact ||
-            (lower.length <= 36 && Regex("""^(?:sob|shob)\s+(?:text|lekha|kichu)?\s*(?:muche\s+dao|clear\s+koro)$""").matches(lower)) ||
-            (lower.length <= 36 && lower.contains("সব") && (lower.contains("মুছে") || lower.contains("ক্লিয়ার")))
+            (!isNarrativeOrQuestion && wordCount <= 5 && lower.length <= 36 && Regex("""^(?:sob|shob)\s+(?:text|lekha|kichu)?\s*(?:muche\s+dao|clear\s+koro)$""").matches(lower)) ||
+            (!isNarrativeOrQuestion && wordCount <= 5 && lower.length <= 36 && Regex("""^(?:সব|সবগুলো|সবকিছু)(?:\s+(?:লেখা|টেক্সট))?\s+(?:মুছে\s+দাও|মুছে\s+ফেলো|ক্লিয়ার\s+করো|ক্লিয়ার\s+কর)$""").matches(lower))
         ) {
             return VoiceCommand.ClearText
         }
 
-        // 8. Language switch (English, Bangla, Banglish mixed phrases — exclude write/translate sentences)
-        val hasTranslateOrWrite = lower.contains("translate") || lower.contains("অনুবাদ") ||
-            Regex("""\b(likho|likhe|write|bolo|bolun|kotha|message|msg)\b""").containsMatchIn(lower) ||
-            lower.contains("লিখ") || lower.contains("মেসেজ") || lower.contains("কথা")
-        val mentionsSwitchOrActivate = Regex("""\b(switch|change|use|set|koro|korun|jao|chalu|activate|keyboard)\b""").containsMatchIn(lower) ||
-            lower.contains("চালু") || lower.contains("যাও") || lower.contains("করো") ||
-            lower.contains("করুন") || lower.contains("সুইচ") || lower.contains("কিবোর্ড")
-        if (!hasTranslateOrWrite && mentionsSwitchOrActivate && lower.length <= 48) {
-            if (lower.contains("bangla") || lower.contains("bengali") || lower.contains("বাংলা")) {
-                return VoiceCommand.SwitchBangla
+        // 8. Preferred Language explicit command (supports Bangla, Banglish, English, Hindi, Arabic)
+        val preferredLangRegex = Regex(
+            """^(?:set\s+)?preferred\s+language\s+(?:to\s+)?(bangla|bengali|banglish|english|hindi|arabic|বাংলা|বাংলিশ|ইংরেজি|হিন্দি|আরবি)(?:\s+(?:করো|কর|করুন|koro|kor|set\s+koro|set))?$""",
+            RegexOption.IGNORE_CASE
+        )
+        preferredLangRegex.matchEntire(trimmed)?.let { m ->
+            val code = when (m.groupValues[1].lowercase()) {
+                "bangla", "bengali", "বাংলা" -> "bn"
+                "banglish", "বাংলিশ" -> "bn-Latn"
+                "english", "ইংরেজি" -> "en"
+                "hindi", "হিন্দি" -> "hi"
+                "arabic", "আরবি" -> "ar"
+                else -> "bn"
             }
-            if (lower.contains("english") || lower.contains("ইংরেজি")) {
-                return VoiceCommand.SwitchEnglish
-            }
-            if (lower.contains("hindi") || lower.contains("হিন্দি")) {
-                return VoiceCommand.SwitchHindi
-            }
-            if (lower.contains("arabic") || lower.contains("আরবি")) {
-                return VoiceCommand.SwitchArabic
-            }
+            return VoiceCommand.SetPreferredLanguage(code)
         }
+        if (!isNarrativeOrQuestion && lower in setOf("banglish করো", "banglish koro", "বাংলিশ করো", "switch to banglish", "use banglish")) {
+            return VoiceCommand.SetPreferredLanguage("bn-Latn")
+        }
+        // Explicit natural Bangla / English typing & keyboard switching phrases
+        if (!isNarrativeOrQuestion && wordCount <= 6 && lower in setOf(
+                "type in bangla", "switch to bangla", "switch to bengali", "bangla te type koro",
+                "banglay type koro", "banglay type kor", "bangla kore dao", "bangla koro",
+                "বাংলা\u09DF টাইপ করো", "বাংলা\u09DF টাইপ কর", "বাংলায় টাইপ করো", "বাংলায় টাইপ কর",
+                "বাংলাতে টাইপ করো", "বাংলা টাইপ করো", "বাংলা করে দাও", "বাংলা করো", "বাংলা কর",
+                "বাংলা\u09DF টাইপিং চালু কর", "বাংলা\u09DF টাইপিং চালু করো", "বাংলা টাইপিং চালু কর", "বাংলা টাইপিং চালু করো"
+            )
+        ) {
+            return VoiceCommand.SwitchBangla
+        }
+        if (!isNarrativeOrQuestion && wordCount <= 6 && lower in setOf(
+                "type in english", "switch to english", "english e type koro", "keyboard english koro",
+                "keyboard english করো", "english kore dao", "english koro",
+                "ইংরেজিতে টাইপ করো", "ইংরেজি কিবোর্ড করো", "কিবোর্ড ইংরেজি করো", "কিবোর্ড ইংরেজি কর",
+                "ইংরেজি কিবোর্ডে যাও", "ইংরেজি করো", "ইংরেজি কর", "ইংরেজি করে দাও",
+                "english keyboard করো", "english keyboard koro"
+            )
+        ) {
+            return VoiceCommand.SwitchEnglish
+        }
+
+        // 8b. Language switch (English, Bangla, Banglish mixed phrases — exclude write/translate/narrative sentences)
+        val hasTranslateOrWrite = lower.contains("translate") || lower.contains("ট্রান্সলেট") || lower.contains("অনুবাদ") ||
+            Regex("""\b(likho|likhe|write|bolo|bolun|kotha|message|msg|kaj|pochondo)\b""").containsMatchIn(lower) ||
+            lower.contains("লিখ") || lower.contains("মেসেজ") || lower.contains("কথা") ||
+            lower.contains("করছি") || lower.contains("করছে") || lower.contains("করেছি") || lower.contains("করেছে") ||
+            lower.contains("করব") || lower.contains("করি ") || lower.endsWith("করি") || lower.contains("করার")
+        val mentionsSwitchOrActivate = Regex("""\b(switch|change|use|set|koro|kor|korun|jao|chalu|activate|keyboard|typing)\b""").containsMatchIn(lower) ||
+            lower.contains("চালু") || lower.contains("যাও") || lower.contains("সুইচ") || lower.contains("কিবোর্ড") || lower.contains("টাইপিং") ||
+            Regex("""(?:^|\s)(?:করো|করুন|কর|করে\s+দাও)(?=\s|$)""").containsMatchIn(lower)
+        val bnBoundaryNegationRegex = Regex("""^\S+(?:\s+(?:কিবোর্ড|keyboard|ভাষা|language))?\s+(?:na|not|noy|bad|skip|off|না|নয়|নয়|বাদ)(?=\s|$)""")
+        if (!hasTranslateOrWrite && mentionsSwitchOrActivate && lower.length <= 56) {
+            val langCandidates = listOf(
+                VoiceCommand.SwitchBangla to listOf("bangla", "bengali", "বাংলা"),
+                VoiceCommand.SwitchEnglish to listOf("english", "ইংরেজি"),
+                VoiceCommand.SwitchHindi to listOf("hindi", "হিন্দি"),
+                VoiceCommand.SwitchArabic to listOf("arabic", "আরবি")
+            )
+            val hits = langCandidates.mapNotNull { (cmd, keywords) ->
+                val lastPos = keywords.maxOf { lower.lastIndexOf(it) }
+                if (lastPos >= 0) {
+                    val after = lower.substring(lastPos).take(28)
+                    val isExplicitlyNegated = bnBoundaryNegationRegex.containsMatchIn(after)
+                    Triple(cmd, lastPos, isExplicitlyNegated)
+                } else null
+            }
+            val positiveHits = hits.filterNot { it.third }
+            positiveHits.maxByOrNull { it.second }?.first?.let { return it }
+        }
+        // Also reject explicit bare negation such as "বাংলা না" / "ইংরেজি কিবোর্ড না" (already returns null when mentionsSwitchOrActivate is false).
 
         // 9. Incognito / Private mode (strict command intent — avoids narrative false hits)
         if (lower in setOf(
@@ -475,30 +861,35 @@ object VoiceCommandParser {
         when {
             lower in setOf(
                 "rewrite formal", "make formal", "make this formal", "make it formal",
+                "make this email formal", "make this message formal",
                 "formal koro", "formal kore dao", "eta formal kore dao", "ei message ta formal kore dao",
-                "ফর্মাল করো", "ফর্মাল কর", "এই মেসেজটা formal করে দাও", "এই লেখাটা formal করে দাও"
+                "ফর্মাল করো", "ফর্মাল কর", "ইমেইলটা ফর্মাল করো", "মেসেজটা ফর্মাল করো",
+                "এই মেসেজটা formal করে দাও", "এই লেখাটা formal করে দাও"
             ) -> return VoiceCommand.VoiceRewrite("Formal", "")
             lower in setOf(
                 "rewrite professionally", "rewrite this professionally", "make professional",
-                "make this professional", "make it professional", "professional koro", "professional kore dao",
+                "make this professional", "make it professional", "make this email professional",
+                "make this message professional", "professional koro", "professional kore dao",
                 "eta professional koro", "eta professional kore dao", "ei message ta professional kore dao",
                 "ei lekhata professional kore dao", "প্রফেশনাল করো", "প্রফেশনাল করে দাও",
+                "এই লেখাটা প্রফেশনাল করে দাও", "এই মেসেজটা প্রফেশনাল করে দাও",
                 "এই মেসেজটা professional করে দাও", "এই লেখাটা professional করে দাও",
                 "মেসেজটা professional করে দাও", "এটা professional করে দাও"
             ) -> return VoiceCommand.VoiceRewrite("Professional", "")
             lower in setOf(
-                "make polite", "make it polite", "make this polite", "polite koro", "polite kore dao",
-                "এই মেসেজটা polite করে দাও", "এটা polite করে দাও"
+                "make polite", "make it polite", "make this polite", "make this message polite",
+                "make this email polite", "polite koro", "polite kore dao",
+                "এই মেসেজটা polite করে দাও", "এটা polite করে দাও", "ভদ্রভাবে লেখো"
             ) -> return VoiceCommand.VoiceRewrite("Polite", "")
             lower in setOf(
-                "make friendly", "make it friendly", "make this friendly", "friendly koro", "friendly kore dao",
-                "এই মেসেজটা friendly করে দাও", "এটা friendly করে দাও"
+                "make friendly", "make it friendly", "make this friendly", "make this message friendly",
+                "friendly koro", "friendly kore dao", "এই মেসেজটা friendly করে দাও", "এটা friendly করে দাও"
             ) -> return VoiceCommand.VoiceRewrite("Friendly", "")
             lower in setOf(
                 "make shorter", "make it shorter", "make this shorter", "shorten", "shorten this",
                 "short koro", "short kore dao", "eta short koro", "eta short kore dao",
                 "ei message ta short kore dao", "এই মেসেজটা short করে দাও", "এই লেখাটা short করে দাও",
-                "ছোট করো", "সংক্ষেপে লেখো", "সংক্ষিপ্ত করো"
+                "ছোট করো", "মেসেজটা ছোট করো", "লেখাটা ছোট করো", "সংক্ষেপে লেখো", "সংক্ষিপ্ত করো"
             ) -> return VoiceCommand.VoiceRewrite("Shorten", "")
             lower in setOf("expand", "expand this", "make it longer", "make this longer", "boro koro", "বড় করো", "বিস্তারিত লেখো") ->
                 return VoiceCommand.VoiceRewrite("Expand", "")
@@ -507,21 +898,26 @@ object VoiceCommandParser {
             lower in setOf("explain", "explain this", "ব্যাখ্যা করো", "বুঝিয়ে দাও") ->
                 return VoiceCommand.VoiceRewrite("Explain", "")
             lower.startsWith("rewrite formal ") ->
-                return VoiceCommand.VoiceRewrite("Formal", trimmed.drop("rewrite formal ".length).trim())
+                return VoiceCommand.VoiceRewrite("Formal", sanitizeOptionalPayload(trimmed.drop("rewrite formal ".length)))
             lower.startsWith("rewrite professionally ") ->
-                return VoiceCommand.VoiceRewrite("Professional", trimmed.drop("rewrite professionally ".length).trim())
-            lower in setOf("rewrite", "rewrite this", "rewrite it", "পুনরা\u09DF লেখো", "পুনরা\u09DF লেখ") ->
-                return VoiceCommand.VoiceRewrite("Rewrite", "")
+                return VoiceCommand.VoiceRewrite("Professional", sanitizeOptionalPayload(trimmed.drop("rewrite professionally ".length)))
+            lower in setOf(
+                "rewrite", "rewrite this", "rewrite it", "rewrite this text", "rewrite the text",
+                "rewrite this message", "rewrite the message", "পুনরা\u09DF লেখো", "পুনরা\u09DF লেখ",
+                "লেখাটা সুন্দর করো", "লেখাটা সুন্দর করে দাও", "সুন্দর করে লেখো"
+            ) -> return VoiceCommand.VoiceRewrite("Rewrite", "")
             lower.startsWith("rewrite ") ->
-                return VoiceCommand.VoiceRewrite("Rewrite", trimmed.drop("rewrite ".length).trim())
+                return VoiceCommand.VoiceRewrite("Rewrite", sanitizeOptionalPayload(trimmed.drop("rewrite ".length)))
             lower in setOf(
                 "fix grammar", "grammar fix", "grammar check", "fix spelling", "fix my grammar",
                 "fix this", "polish this", "polish kore dao", "eta polish kore dao",
                 "এই মেসেজটা polish করে দাও", "এই লেখাটা polish করে দাও",
                 "grammar thik koro", "thik kore dao", "eta thik kore dao",
                 "eta thik koro", "banan thik koro", "বানান ঠিক করো", "বানান ঠিক কর",
+                "বানানগুলো ঠিক করে দাও", "ভুলগুলো ঠিক করে দাও",
                 "ঠিক করে দাও", "এই লেখাটা ঠিক করে দাও", "লেখাটা ঠিক করে দাও", "এটা ঠিক করে দাও"
-            ) || (lower.length <= 42 && (lower.contains("ঠিক করে দাও") || lower.contains("বানান ঠিক") || lower.contains("thik kore dao"))) ->
+            ) || (!isNarrativeOrQuestion && wordCount <= 5 && lower.length <= 36 &&
+                Regex("""^(?:এটা|এই\s+লেখা(?:টা)?|এই\s+মেসেজ(?:টা)?|বানান(?:টা|গুলো)?|ভুল(?:গুলো)?|গ্রামার|grammar|spelling)\s+(?:ঠিক\s+করে\s+দাও|ঠিক\s+করো|thik\s+kore\s+dao)$""").matches(lower)) ->
                 return VoiceCommand.VoiceRewrite("Grammar & Spelling", "")
         }
 
@@ -549,19 +945,29 @@ object VoiceCommandParser {
             }
         }
 
-        // 13. Translate (supports EN "into"/"to", Banglish "eta ... e translate kore dao", and Bangla nukta-normalized)
-        val normalizedEnTranslate = Regex("""^translate\s+(?:this\s+|it\s+)?(?:to|into)\s+([a-z]+)(?:\s+(.+))?$""", RegexOption.IGNORE_CASE)
+        // 13. Translate (supports EN "from X to Y" / "into" / "to", Banglish, and Bangla ট্রান্সলেট/অনুবাদ)
+        val fromToTranslate = Regex("""^translate\s+(?:from\s+)?(?:bangla|bengali|english|hindi|arabic|banglish)\s+(?:to|into)\s+([a-z]+)(?:\s+(.+))?$""", RegexOption.IGNORE_CASE)
+            .matchEntire(trimmed)
+        if (fromToTranslate != null) {
+            val lang = fromToTranslate.groupValues[1].replaceFirstChar { it.uppercase() }
+            val payload = sanitizeOptionalPayload(fromToTranslate.groupValues[2])
+            return VoiceCommand.TranslateText(lang, payload)
+        }
+        val normalizedEnTranslate = Regex("""^translate\s+(?:(?:this|the|that)\s+(?:text|message|sentence|draft|paragraph|line|note)\s+|(?:this|it|that)\s+)?(?:to|into)\s+([a-z]+)(?:\s+(.+))?$""", RegexOption.IGNORE_CASE)
             .matchEntire(trimmed)
         if (normalizedEnTranslate != null) {
             val lang = normalizedEnTranslate.groupValues[1].replaceFirstChar { it.uppercase() }
-            val payload = normalizedEnTranslate.groupValues[2].trim()
+            val payload = sanitizeOptionalPayload(normalizedEnTranslate.groupValues[2])
             return VoiceCommand.TranslateText(lang, payload)
         }
         when {
             lower in setOf(
                 "bangla te translate koro", "bangla te translate kore dao", "eta bangla te translate koro",
                 "eta bangla te translate kore dao", "banglay translate koro", "banglay translate kore dao",
-                "banglay onubad koro", "banglay likho", "bangla te likho"
+                "banglay onubad koro", "banglay likho", "bangla te likho",
+                "bangla তে অনুবাদ করো", "bangla তে ট্রান্সলেট করো", "ইংরেজি থেকে বাংলা অনুবাদ করো",
+                "ইংরেজি থেকে বাংলা\u09DF অনুবাদ করো", "বাংলা\u09DF ট্রান্সলেট করো", "বাংলাতে ট্রান্সলেট করো",
+                "এটা বাংলা\u09DF ট্রান্সলেট করো", "এটা বাংলাতে ট্রান্সলেট করো"
             ) -> return VoiceCommand.TranslateText("Bangla", "")
             lower.startsWith("bangla te translate koro ") ->
                 return VoiceCommand.TranslateText("Bangla", trimmed.drop("bangla te translate koro ".length).trim())
@@ -569,27 +975,42 @@ object VoiceCommandParser {
                 return VoiceCommand.TranslateText("Bangla", trimmed.drop("bangla te translate kore dao ".length).trim())
             lower in setOf(
                 "english e translate koro", "english e translate kore dao", "eta english e translate koro",
-                "eta english e translate kore dao", "english translate koro", "english e onubad koro"
+                "eta english e translate kore dao", "english translate koro", "english e onubad koro",
+                "english এ অনুবাদ করো", "english এ ট্রান্সলেট করো", "বাংলা থেকে ইংরেজি অনুবাদ করো",
+                "বাংলা থেকে ইংরেজিতে অনুবাদ করো", "ইংরেজিতে ট্রান্সলেট করো", "এটা ইংরেজিতে ট্রান্সলেট করো"
             ) -> return VoiceCommand.TranslateText("English", "")
             lower.startsWith("english e translate koro ") ->
                 return VoiceCommand.TranslateText("English", trimmed.drop("english e translate koro ".length).trim())
             lower.startsWith("english e translate kore dao ") ->
                 return VoiceCommand.TranslateText("English", trimmed.drop("english e translate kore dao ".length).trim())
-            lower in setOf("ইংরেজিতে অনুবাদ করো", "ইংরেজিতে অনুবাদ করে দাও", "এটা ইংরেজিতে অনুবাদ করো") ->
-                return VoiceCommand.TranslateText("English", "")
+            lower in setOf(
+                "ইংরেজিতে অনুবাদ করো", "ইংরেজিতে অনুবাদ করে দাও", "এটা ইংরেজিতে অনুবাদ করো",
+                "এই লেখাটা ইংরেজিতে অনুবাদ করো", "এই লেখাটা ইংরেজিতে অনুবাদ করে দাও",
+                "লেখাটা ইংরেজিতে অনুবাদ করো", "এই টেক্সটটা ইংরেজিতে অনুবাদ করো",
+                "এই মেসেজটা ইংরেজিতে অনুবাদ করো", "এই লেখা ইংরেজিতে অনুবাদ করো"
+            ) -> return VoiceCommand.TranslateText("English", "")
             lower.startsWith("ইংরেজিতে অনুবাদ করো ") ->
                 return VoiceCommand.TranslateText("English", trimmed.drop("ইংরেজিতে অনুবাদ করো ".length).trim())
             lower.startsWith("ইংরেজিতে অনুবাদ করে দাও ") ->
                 return VoiceCommand.TranslateText("English", trimmed.drop("ইংরেজিতে অনুবাদ করে দাও ".length).trim())
-            lower in setOf("বাংলায় অনুবাদ করো", "বাংলায় অনুবাদ করে দাও", "এটা বাংলায় অনুবাদ করো") ->
-                return VoiceCommand.TranslateText("Bangla", "")
-            lower.startsWith("বাংলায় অনুবাদ করো ") ->
-                return VoiceCommand.TranslateText("Bangla", trimmed.drop("বাংলায় অনুবাদ করো ".length).trim())
-            lower.startsWith("বাংলায় অনুবাদ করে দাও ") ->
-                return VoiceCommand.TranslateText("Bangla", trimmed.drop("বাংলায় অনুবাদ করে দাও ".length).trim())
-            lower in setOf("হিন্দিতে অনুবাদ করো", "হিন্দিতে অনুবাদ করে দাও") ->
+            lower in setOf(
+                "বাংলা\u09DF অনুবাদ করো", "বাংলা\u09DF অনুবাদ করে দাও", "এটা বাংলা\u09DF অনুবাদ করো",
+                "এই লেখাটা বাংলা\u09DF অনুবাদ করো", "এই লেখাটা বাংলা\u09DF অনুবাদ করে দাও",
+                "লেখাটা বাংলা\u09DF অনুবাদ করো", "এই টেক্সটটা বাংলা\u09DF অনুবাদ করো",
+                "এই মেসেজটা বাংলা\u09DF অনুবাদ করো", "এই লেখা বাংলা\u09DF অনুবাদ করো",
+                "বাংলাতে অনুবাদ করো", "বাংলাতে অনুবাদ করে দাও"
+            ) -> return VoiceCommand.TranslateText("Bangla", "")
+            lower.startsWith("বাংলা\u09DF অনুবাদ করো ") ->
+                return VoiceCommand.TranslateText("Bangla", trimmed.drop("বাংলা\u09DF অনুবাদ করো ".length).trim())
+            lower.startsWith("বাংলা\u09DF অনুবাদ করে দাও ") ->
+                return VoiceCommand.TranslateText("Bangla", trimmed.drop("বাংলা\u09DF অনুবাদ করে দাও ".length).trim())
+            lower in setOf(
+                "banglish এ অনুবাদ করো", "বাংলিশে অনুবাদ করো", "এই লেখাটা বাংলিশে অনুবাদ করো",
+                "এটা বাংলিশে অনুবাদ করো", "banglish e translate koro", "eta banglish e translate koro"
+            ) -> return VoiceCommand.TranslateText("Banglish", "")
+            lower in setOf("হিন্দিতে অনুবাদ করো", "হিন্দিতে অনুবাদ করে দাও", "এই লেখাটা হিন্দিতে অনুবাদ করো", "হিন্দিতে ট্রান্সলেট করো") ->
                 return VoiceCommand.TranslateText("Hindi", "")
-            lower in setOf("আরবিতে অনুবাদ করো", "আরবিতে অনুবাদ করে দাও") ->
+            lower in setOf("আরবিতে অনুবাদ করো", "আরবিতে অনুবাদ করে দাও", "এই লেখাটা আরবিতে অনুবাদ করো", "আরবিতে ট্রান্সলেট করো") ->
                 return VoiceCommand.TranslateText("Arabic", "")
         }
 
@@ -599,15 +1020,14 @@ object VoiceCommandParser {
     fun applyVoicePunctuation(spoken: String): String {
         val norm = normalizeForMatch(spoken)
         return norm
-            .replace(Regex("\\s+comma\\b", RegexOption.IGNORE_CASE), ",")
-            .replace(Regex("\\s+period\\b", RegexOption.IGNORE_CASE), ".")
-            .replace(Regex("\\s+full\\s*stop\\b", RegexOption.IGNORE_CASE), ".")
-            .replace(Regex("\\s+question\\s+mark\\b", RegexOption.IGNORE_CASE), "?")
-            .replace(Regex("\\s+exclamation\\s+mark\\b", RegexOption.IGNORE_CASE), "!")
-            .replace(Regex("\\s*new\\s+line\\s*", RegexOption.IGNORE_CASE), "\n")
+            .replace(Regex("(?<=^|\\s)comma(?!\\s+(?:splice|separated|delimited|operator|in)\\b)\\b", RegexOption.IGNORE_CASE), ",")
+            .replace(Regex("(?<=^|\\s)period(?!\\s+(?:of|is|was|in|for|from|after|before|between|time|table)\\b)\\b", RegexOption.IGNORE_CASE), ".")
+            .replace(Regex("(?<=^|\\s)full\\s*stop\\b", RegexOption.IGNORE_CASE), ".")
+            .replace(Regex("(?<=^|\\s)question\\s+mark\\b", RegexOption.IGNORE_CASE), "?")
+            .replace(Regex("(?<=^|\\s)exclamation\\s+mark\\b", RegexOption.IGNORE_CASE), "!")
+            .replace(Regex("(?<!brand\\s)\\s*\\bnew\\s+line\\b(?!\\s+(?:of|is|was|in|for|at|on)\\b)\\s*", RegexOption.IGNORE_CASE), "\n")
             .replace(Regex("(?<=^|\\s)কমা(?=\\s|\$)"), ",")
             .replace(Regex("(?<=^|\\s)দাঁ[ড়]ি(?=\\s|\$)"), "।")
-            .replace(Regex("(?<=^|\\s)দা[ড়]ি(?=\\s|\$)"), "।")
             .replace(Regex("(?<=^|\\s)ফুল\\s*স্টপ(?=\\s|\$)"), ".")
             .replace(Regex("(?<=^|\\s)প্রশ্নবোধক\\s+চিহ্ন(?=\\s|\$)"), "?")
             .replace(Regex("(?<=^|\\s)আশ্চর্যবোধক\\s+চিহ্ন(?=\\s|\$)"), "!")
@@ -616,6 +1036,75 @@ object VoiceCommandParser {
             .replace(Regex(" *\\n *"), "\n")
             .trim()
     }
+
+    private val isolatedFillerRegex = Regex(
+        """(?i)(?:^|\s)(?:um+|uh+|uhm+|erm+|hmm+|আহ+|উম+|ই\u09DFে)(?=\s|$)"""
+    )
+    private val enImmediateStutterRegex = Regex(
+        """\b(i|you|we|they|he|she|it|the|a|an|to|is|am|are|was|were|will|can|do|please|want|need|my|this)\s+\1\b""",
+        RegexOption.IGNORE_CASE
+    )
+    private val bnPronounStutterRegex = Regex(
+        """(?<=^|\s)(আমি|তুমি|আপনি|আমরা|সে|তিনি|এটা|ওটা|এই|ওই|মানে|তো|যে)(?:\s+\1)+(?=\s|$)"""
+    )
+    private val bengaliCharRegex = Regex("""[\u0980-\u09FF]""")
+
+    /**
+     * Deterministic, meaning-preserving cleanup for real imperfect speech:
+     * removes pure isolated hesitation noises and accidental pronoun/function-word stutters
+     * while preserving intentional reduplication (e.g., "ভালো ভালো", "ধীরে ধীরে", "বার বার").
+     */
+    fun cleanImperfectDictation(raw: String, preferBanglish: Boolean = false): String {
+        val punctuated = applyVoicePunctuation(raw)
+        if (punctuated.isBlank()) return ""
+        var cleaned = punctuated
+            .replace(isolatedFillerRegex, " ")
+            .replace(enImmediateStutterRegex, "$1")
+            .replace(bnPronounStutterRegex, "$1")
+            .replace(multiSpaceRegex, " ")
+            .trim()
+        if (cleaned.isBlank()) cleaned = punctuated
+        return if (preferBanglish && bengaliCharRegex.containsMatchIn(cleaned)) {
+            com.example.core.language.BanglishTransliterator.toBanglish(cleaned)
+        } else {
+            cleaned
+        }
+    }
+
+    /**
+     * Returns true when real SpeechRecognizer N-best output benefits from fast
+     * meaning-preserving Gemini disambiguation (multiple distinct candidates,
+     * hesitation/stutter cues, Banglish transliteration, or multi-word utterances).
+     */
+    fun shouldRefineWithAi(candidates: List<String>, rawText: String, preferBanglish: Boolean): Boolean {
+        val distinct = candidates.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        if (distinct.isEmpty()) return false
+        if (preferBanglish) return true
+        if (distinct.size > 1) return true
+        if (isolatedFillerRegex.containsMatchIn(rawText) ||
+            enImmediateStutterRegex.containsMatchIn(rawText) ||
+            bnPronounStutterRegex.containsMatchIn(rawText)
+        ) {
+            return true
+        }
+        return false
+    }
+}
+
+internal interface SpeechRecognizerClient {
+    fun setRecognitionListener(listener: RecognitionListener)
+    fun startListening(intent: Intent)
+    fun cancel()
+    fun destroy()
+}
+
+private class AndroidSpeechRecognizerClient(
+    private val delegate: SpeechRecognizer
+) : SpeechRecognizerClient {
+    override fun setRecognitionListener(listener: RecognitionListener) = delegate.setRecognitionListener(listener)
+    override fun startListening(intent: Intent) = delegate.startListening(intent)
+    override fun cancel() = delegate.cancel()
+    override fun destroy() = delegate.destroy()
 }
 
 class SpeechAndTtsManager(private val context: Context) {
@@ -623,15 +1112,23 @@ class SpeechAndTtsManager(private val context: Context) {
     private val _voiceState = MutableStateFlow<VoiceUiState>(VoiceUiState.Idle)
     val voiceState: StateFlow<VoiceUiState> = _voiceState.asStateFlow()
 
+    private val _isMicActive = MutableStateFlow(false)
+    val isMicActive: StateFlow<Boolean> = _isMicActive.asStateFlow()
+
+    private val _sessionPhase = MutableStateFlow(VoiceSessionPhase.IDLE)
+    val sessionPhase: StateFlow<VoiceSessionPhase> = _sessionPhase.asStateFlow()
+
     private val _isTtsSpeaking = MutableStateFlow(false)
     val isTtsSpeaking: StateFlow<Boolean> = _isTtsSpeaking.asStateFlow()
 
     private val _ttsCompletionCounter = MutableStateFlow(0L)
     val ttsCompletionCounter: StateFlow<Long> = _ttsCompletionCounter.asStateFlow()
 
-    private var speechRecognizer: SpeechRecognizer? = null
+    private var speechRecognizer: SpeechRecognizerClient? = null
     private var tts: TextToSpeech? = null
     private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+    private val audioFocusLock = Any()
+    private val ttsStateLock = Any()
     private var focusRequest: AudioFocusRequest? = null
 
     @Volatile
@@ -643,17 +1140,85 @@ class SpeechAndTtsManager(private val context: Context) {
     @Volatile
     private var activeUtteranceId: String? = null
     @Volatile
+    private var pendingPreSpeechRetry: Boolean = false
+    @Volatile
     private var stoppedByUser = false
     @Volatile
     private var lastRecognizedErrorCode: Int? = null
+    @Volatile
+    private var configuredLanguageTag: String = "en-US"
+    @Volatile
+    private var configuredSilenceTimeoutMs: Long = 5_000L
+    @Volatile
+    private var configuredAutoStopEnabled: Boolean = true
+    @Volatile
+    private var activeSilenceGeneration: Long = 0L
+    @Volatile
+    private var speechStarted: Boolean = false
+    @Volatile
+    private var silenceCountdownArmed: Boolean = false
+    @Volatile
+    private var receivedRmsEvent: Boolean = false
+    @Volatile
+    private var lastRmsAboveThreshold: Boolean = false
+    @Volatile
+    private var consecutiveHighRmsFrames: Int = 0
+    @Volatile
+    private var lastPartialTranscript: String = ""
+    @Volatile
+    private var preSpeechRetryCount: Int = 0
+    @Volatile
+    private var maxPreSpeechRetries: Int = 2
+    @Volatile
+    private var activeRetryGeneration: Long = 0L
+    @Volatile
+    private var activeProcessingGeneration: Long = 0L
+
+    private fun runOnMain(block: () -> Unit) {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            block()
+        } else {
+            mainHandler.post(block)
+        }
+    }
+
+    // Testable hooks (default strictly to real Android SDK calls in production)
+    private var recognizerFactory: (Context) -> SpeechRecognizerClient = { ctx ->
+        AndroidSpeechRecognizerClient(SpeechRecognizer.createSpeechRecognizer(ctx))
+    }
+    private var recognitionAvailabilityChecker: (Context) -> Boolean = { SpeechRecognizer.isRecognitionAvailable(it) }
+    private var micPermissionChecker: (Context) -> Boolean = {
+        ContextCompat.checkSelfPermission(it, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+    }
+    private var phoneCallChecker: () -> Boolean = {
+        val mode = audioManager?.mode ?: AudioManager.MODE_NORMAL
+        mode == AudioManager.MODE_IN_CALL || mode == AudioManager.MODE_IN_COMMUNICATION
+    }
+    private var activeListenerForTest: RecognitionListener? = null
+
+    internal fun configureTestHooks(
+        recognizerFactory: ((Context) -> SpeechRecognizerClient)? = null,
+        availabilityChecker: ((Context) -> Boolean)? = null,
+        permissionChecker: ((Context) -> Boolean)? = null,
+        phoneCallChecker: (() -> Boolean)? = null
+    ) {
+        if (recognizerFactory != null) this.recognizerFactory = recognizerFactory
+        if (availabilityChecker != null) this.recognitionAvailabilityChecker = availabilityChecker
+        if (permissionChecker != null) this.micPermissionChecker = permissionChecker
+        if (phoneCallChecker != null) this.phoneCallChecker = phoneCallChecker
+    }
+
+    internal fun currentListenerForTest(): RecognitionListener? = activeListenerForTest
 
     val lastErrorCode: Int? get() = lastRecognizedErrorCode
+    fun hasSpeechStarted(): Boolean = speechStarted
 
     private data class PendingSpeech(
         val text: String,
         val localeTag: String,
         val pitch: Float,
-        val speechRate: Float
+        val speechRate: Float,
+        val voiceProfileName: String? = null
     )
 
     @Volatile
@@ -661,62 +1226,237 @@ class SpeechAndTtsManager(private val context: Context) {
 
     private val mainHandler = Handler(Looper.getMainLooper())
 
-    private val focusListener = AudioManager.OnAudioFocusChangeListener { change ->
-        if (change == AudioManager.AUDIOFOCUS_LOSS || change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
-            VoicePipelineLog.record("AUDIO_FOCUS_LOST", "Paused TTS & Mic ($change)")
-            if (Looper.myLooper() == Looper.getMainLooper()) {
-                stopSpeaking()
-                cancelListening()
+    private val silenceTimeoutRunnable = Runnable {
+        val gen = activeSilenceGeneration
+        // CRITICAL: Never stop listening via silence timeout BEFORE speech has actually been detected!
+        if (!configuredAutoStopEnabled || !speechStarted || gen != listenGeneration || stoppedByUser) {
+            return@Runnable
+        }
+        val state = _voiceState.value
+        if (state is VoiceUiState.Listening || state is VoiceUiState.PartialResult) {
+            silenceCountdownArmed = false
+            val rescuedPartial = lastPartialTranscript.trim()
+            cancelAllTimers()
+            stoppedByUser = true
+            listenGeneration++
+            destroyRecognizer()
+            _isMicActive.value = false
+            VoicePipelineLog.record(
+                "MIC_SILENCE_TIMEOUT",
+                "Auto-stopped after ${configuredSilenceTimeoutMs}ms post-speech silence (partialLen=${rescuedPartial.length})"
+            )
+            if (rescuedPartial.isNotEmpty()) {
+                _sessionPhase.value = VoiceSessionPhase.PROCESSING
+                _voiceState.value = VoiceUiState.Processing
+                deliverTranscript(listOf(rescuedPartial))
             } else {
-                mainHandler.post {
-                    stopSpeaking()
-                    cancelListening()
-                }
+                _sessionPhase.value = VoiceSessionPhase.IDLE
+                _voiceState.value = VoiceUiState.Idle
             }
         }
     }
 
-    fun isInPhoneCall(): Boolean {
-        val mode = audioManager?.mode ?: return false
-        return mode == AudioManager.MODE_IN_CALL || mode == AudioManager.MODE_IN_COMMUNICATION
+    private val preSpeechRetryRunnable = Runnable {
+        pendingPreSpeechRetry = false
+        val gen = activeRetryGeneration
+        if (gen != listenGeneration || stoppedByUser || speechStarted) {
+            return@Runnable
+        }
+        VoicePipelineLog.record("MIC_PRE_SPEECH_RETRY", "Restarting recognizer (attempt=$preSpeechRetryCount)")
+        createAndStartRecognizer(
+            gen = gen,
+            languageTag = configuredLanguageTag,
+            autoStopEnabled = configuredAutoStopEnabled
+        )
     }
 
-    fun hasBluetoothAudioRoute(): Boolean {
-        val devices = audioManager?.getDevices(AudioManager.GET_DEVICES_OUTPUTS) ?: return false
-        return devices.any {
-            it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO || it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP
+    private val processingWatchdogRunnable = Runnable {
+        val gen = activeProcessingGeneration
+        if (gen != listenGeneration || stoppedByUser) return@Runnable
+        if (_voiceState.value !is VoiceUiState.Processing) return@Runnable
+        val rescuedPartial = lastPartialTranscript.trim()
+        stoppedByUser = true
+        listenGeneration++
+        destroyRecognizer()
+        _isMicActive.value = false
+        if (rescuedPartial.isNotEmpty()) {
+            VoicePipelineLog.record("MIC_PROCESSING_RESCUE", "Delivered partial len=${rescuedPartial.length}")
+            deliverTranscript(listOf(rescuedPartial))
+        } else {
+            _sessionPhase.value = VoiceSessionPhase.IDLE
+            _voiceState.value = VoiceUiState.Idle
+            VoicePipelineLog.record("MIC_PROCESSING_TIMEOUT", "Returned cleanly to Speak Now")
         }
+    }
+
+    private val readyWatchdogRunnable = Runnable {
+        val gen = activeReadyGeneration
+        if (gen != listenGeneration || stoppedByUser) return@Runnable
+        if (_voiceState.value !is VoiceUiState.Starting) return@Runnable
+        cancelAllTimers()
+        stoppedByUser = true
+        listenGeneration++
+        destroyRecognizer()
+        _isMicActive.value = false
+        _sessionPhase.value = VoiceSessionPhase.IDLE
+        VoicePipelineLog.record("MIC_READY_TIMEOUT", "onReadyForSpeech never arrived within ${READY_WATCHDOG_MS}ms")
+        _voiceState.value = VoiceUiState.Error(
+            "SPEECH_RECOGNIZER_UNAVAILABLE: Speech engine did not become ready. Check Google/Speech Services and retry."
+        )
+    }
+
+    private val bargeInStartRunnable = Runnable {
+        val gen = activeBargeInGeneration
+        pendingBargeInStart = false
+        if (gen != listenGeneration || stoppedByUser) return@Runnable
+        createAndStartRecognizer(
+            gen = gen,
+            languageTag = configuredLanguageTag,
+            autoStopEnabled = configuredAutoStopEnabled
+        )
+    }
+
+    @Volatile
+    private var activeReadyGeneration: Long = 0L
+    @Volatile
+    private var activeBargeInGeneration: Long = 0L
+    @Volatile
+    private var pendingBargeInStart: Boolean = false
+
+    private fun armSilenceCountdown(gen: Long) {
+        if (!configuredAutoStopEnabled || !speechStarted || gen != listenGeneration || stoppedByUser) return
+        if (silenceCountdownArmed) return
+        silenceCountdownArmed = true
+        activeSilenceGeneration = gen
+        _sessionPhase.value = VoiceSessionPhase.SILENCE_COUNTDOWN
+        mainHandler.removeCallbacks(silenceTimeoutRunnable)
+        mainHandler.postDelayed(silenceTimeoutRunnable, configuredSilenceTimeoutMs)
+    }
+
+    private fun restartSilenceCountdown(gen: Long) {
+        if (!configuredAutoStopEnabled || !speechStarted || gen != listenGeneration || stoppedByUser) return
+        silenceCountdownArmed = true
+        activeSilenceGeneration = gen
+        _sessionPhase.value = VoiceSessionPhase.SILENCE_COUNTDOWN
+        mainHandler.removeCallbacks(silenceTimeoutRunnable)
+        mainHandler.postDelayed(silenceTimeoutRunnable, configuredSilenceTimeoutMs)
+    }
+
+    private fun cancelSilenceTimer() {
+        silenceCountdownArmed = false
+        mainHandler.removeCallbacks(silenceTimeoutRunnable)
+    }
+
+    private fun cancelAllTimers() {
+        cancelSilenceTimer()
+        pendingBargeInStart = false
+        pendingPreSpeechRetry = false
+        mainHandler.removeCallbacks(bargeInStartRunnable)
+        mainHandler.removeCallbacks(preSpeechRetryRunnable)
+        mainHandler.removeCallbacks(processingWatchdogRunnable)
+        mainHandler.removeCallbacks(readyWatchdogRunnable)
+    }
+
+    private fun destroyRecognizer() {
+        activeListenerForTest = null
+        try {
+            speechRecognizer?.cancel()
+            speechRecognizer?.destroy()
+        } catch (e: Throwable) {
+            VoicePipelineLog.record("MIC_DESTROY_ERR", e.javaClass.simpleName)
+        }
+        speechRecognizer = null
+    }
+
+    private fun deliverTranscript(candidates: List<String>) {
+        val cleanCandidates = candidates.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        val strippedForCmd = cleanCandidates.map { VoiceCommandParser.stripTrailingSpokenPunctuation(it).ifBlank { it } }
+        val (selectedCmdText, cmd) = VoiceCommandParser.parseBest(strippedForCmd)
+        val selected = if (cmd != null) selectedCmdText else cleanCandidates.firstOrNull().orEmpty()
+        if (selected.isBlank()) {
+            VoicePipelineLog.record("MIC_EMPTY", "Empty transcript")
+            _sessionPhase.value = VoiceSessionPhase.IDLE
+            _voiceState.value = VoiceUiState.Error("No speech recognized.")
+        } else {
+            val rescued = cleanCandidates.firstOrNull() != selected
+            val formatted = if (cmd == null) VoiceCommandParser.applyVoicePunctuation(selected) else selected
+            VoicePipelineLog.record(
+                "MIC_RESULT",
+                "intent=${cmd?.let { it::class.simpleName } ?: "Dictation"} lang=$configuredLanguageTag cands=${cleanCandidates.size} len=${formatted.length} rescued=$rescued"
+            )
+            _sessionPhase.value = VoiceSessionPhase.IDLE
+            _voiceState.value = VoiceUiState.FinalResult(formatted, cmd, rawCandidates = cleanCandidates)
+        }
+    }
+
+    private val focusListener = AudioManager.OnAudioFocusChangeListener { change ->
+        // AudioFocus is held strictly for TTS playback. SpeechRecognizer manages its own audio focus
+        // (and Google Speech Services itself requests AUDIOFOCUS_GAIN_TRANSIENT when starting!),
+        // so transient focus loss MUST NOT cancel an active microphone session.
+        if (change == AudioManager.AUDIOFOCUS_LOSS || change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
+            VoicePipelineLog.record("AUDIO_FOCUS_LOST", "Paused TTS only ($change)")
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                stopSpeaking()
+            } else {
+                mainHandler.post { stopSpeaking() }
+            }
+        }
+    }
+
+    fun isInPhoneCall(): Boolean = phoneCallChecker()
+
+    fun hasBluetoothAudioRoute(): Boolean {
+        val am = audioManager ?: return false
+        val outputs = am.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+        val inputs = am.getDevices(AudioManager.GET_DEVICES_INPUTS)
+        val isBtType: (AudioDeviceInfo) -> Boolean = { info ->
+            info.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                info.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
+                (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                    (info.type == AudioDeviceInfo.TYPE_BLE_HEADSET || info.type == AudioDeviceInfo.TYPE_BLE_SPEAKER))
+        }
+        val commDeviceBt = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            am.communicationDevice?.let(isBtType) == true
+        } else {
+            false
+        }
+        @Suppress("DEPRECATION")
+        return am.isBluetoothScoOn || commDeviceBt || outputs.any(isBtType) || inputs.any(isBtType)
     }
 
     private fun requestAudioFocus(): Boolean {
         val am = audioManager ?: return true
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            focusRequest?.let { am.abandonAudioFocusRequest(it) }
-            val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
-                .setAudioAttributes(
-                    AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_ASSISTANCE_ACCESSIBILITY)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                        .build()
-                )
-                .setOnAudioFocusChangeListener(focusListener)
-                .build()
-            focusRequest = req
-            am.requestAudioFocus(req) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
-        } else {
-            @Suppress("DEPRECATION")
-            am.requestAudioFocus(focusListener, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+        return synchronized(audioFocusLock) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                focusRequest?.let { am.abandonAudioFocusRequest(it) }
+                val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+                    .setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_ASSISTANCE_ACCESSIBILITY)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                            .build()
+                    )
+                    .setOnAudioFocusChangeListener(focusListener)
+                    .build()
+                focusRequest = req
+                am.requestAudioFocus(req) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+            } else {
+                @Suppress("DEPRECATION")
+                am.requestAudioFocus(focusListener, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+            }
         }
     }
 
     private fun abandonAudioFocus() {
         val am = audioManager ?: return
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            focusRequest?.let { am.abandonAudioFocusRequest(it) }
-            focusRequest = null
-        } else {
-            @Suppress("DEPRECATION")
-            am.abandonAudioFocus(focusListener)
+        synchronized(audioFocusLock) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                focusRequest?.let { am.abandonAudioFocusRequest(it) }
+                focusRequest = null
+            } else {
+                @Suppress("DEPRECATION")
+                am.abandonAudioFocus(focusListener)
+            }
         }
     }
 
@@ -728,47 +1468,75 @@ class SpeechAndTtsManager(private val context: Context) {
             if (ttsReady) {
                 tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                     override fun onStart(utteranceId: String?) {
-                        if (utteranceId != null && utteranceId != activeUtteranceId) {
+                        val accepted = synchronized(ttsStateLock) {
+                            if (utteranceId == null || activeUtteranceId == null || utteranceId != activeUtteranceId) {
+                                false
+                            } else {
+                                _isTtsSpeaking.value = true
+                                true
+                            }
+                        }
+                        if (!accepted) {
                             VoicePipelineLog.record("STALE_TTS_IGNORED", "onStart")
                             return
                         }
-                        _isTtsSpeaking.value = true
                         VoicePipelineLog.record("TTS_START", utteranceId.orEmpty())
                     }
 
                     override fun onDone(utteranceId: String?) {
-                        if (utteranceId != null && utteranceId != activeUtteranceId) {
+                        val accepted = synchronized(ttsStateLock) {
+                            if (utteranceId == null || activeUtteranceId == null || utteranceId != activeUtteranceId) {
+                                false
+                            } else {
+                                activeUtteranceId = null
+                                _isTtsSpeaking.value = false
+                                _ttsCompletionCounter.value = _ttsCompletionCounter.value + 1L
+                                true
+                            }
+                        }
+                        if (!accepted) {
                             VoicePipelineLog.record("STALE_TTS_IGNORED", "onDone")
                             return
                         }
-                        activeUtteranceId = null
-                        _isTtsSpeaking.value = false
-                        _ttsCompletionCounter.value = _ttsCompletionCounter.value + 1L
                         if (!isListening()) abandonAudioFocus()
                         VoicePipelineLog.record("TTS_DONE", utteranceId.orEmpty())
                     }
 
                     @Deprecated("Deprecated in Java")
                     override fun onError(utteranceId: String?) {
-                        if (utteranceId != null && utteranceId != activeUtteranceId) {
+                        val accepted = synchronized(ttsStateLock) {
+                            if (utteranceId == null || activeUtteranceId == null || utteranceId != activeUtteranceId) {
+                                false
+                            } else {
+                                activeUtteranceId = null
+                                _isTtsSpeaking.value = false
+                                _ttsCompletionCounter.value = _ttsCompletionCounter.value + 1L
+                                true
+                            }
+                        }
+                        if (!accepted) {
                             VoicePipelineLog.record("STALE_TTS_IGNORED", "onError")
                             return
                         }
-                        activeUtteranceId = null
-                        _isTtsSpeaking.value = false
-                        _ttsCompletionCounter.value = _ttsCompletionCounter.value + 1L
                         if (!isListening()) abandonAudioFocus()
                         VoicePipelineLog.record("TTS_ERROR", "utterance=${utteranceId.orEmpty()}")
                     }
 
                     override fun onError(utteranceId: String?, errorCode: Int) {
-                        if (utteranceId != null && utteranceId != activeUtteranceId) {
+                        val accepted = synchronized(ttsStateLock) {
+                            if (utteranceId == null || activeUtteranceId == null || utteranceId != activeUtteranceId) {
+                                false
+                            } else {
+                                activeUtteranceId = null
+                                _isTtsSpeaking.value = false
+                                _ttsCompletionCounter.value = _ttsCompletionCounter.value + 1L
+                                true
+                            }
+                        }
+                        if (!accepted) {
                             VoicePipelineLog.record("STALE_TTS_IGNORED", "onErrorCode")
                             return
                         }
-                        activeUtteranceId = null
-                        _isTtsSpeaking.value = false
-                        _ttsCompletionCounter.value = _ttsCompletionCounter.value + 1L
                         if (!isListening()) abandonAudioFocus()
                         VoicePipelineLog.record("TTS_ERROR", "code=$errorCode")
                     }
@@ -777,7 +1545,7 @@ class SpeechAndTtsManager(private val context: Context) {
             val queued = pendingSpeak
             pendingSpeak = null
             if (ttsReady && queued != null) {
-                speakImmediate(queued.text, queued.localeTag, queued.pitch, queued.speechRate)
+                speakImmediate(queued.text, queued.localeTag, queued.pitch, queued.speechRate, queued.voiceProfileName)
             } else if (!ttsReady && queued != null) {
                 _isTtsSpeaking.value = false
                 VoicePipelineLog.record("TTS_ERROR", "Init failed (status=$status)")
@@ -786,40 +1554,99 @@ class SpeechAndTtsManager(private val context: Context) {
         }
     }
 
-    private fun speakImmediate(text: String, localeTag: String, pitch: Float = 1.0f, speechRate: Float = 1.0f) {
+    private fun selectPreferredVoice(engine: TextToSpeech, targetLocale: Locale, voiceProfileName: String?) {
+        if (voiceProfileName.isNullOrBlank()) return
+        val wantFemale = voiceProfileName.equals("NATURAL_FEMALE", ignoreCase = true) ||
+            voiceProfileName.equals("SOFT", ignoreCase = true)
+        val wantMale = voiceProfileName.equals("NATURAL_MALE", ignoreCase = true)
+        if (!wantFemale && !wantMale) return
+        val targetLang = targetLocale.language.lowercase(Locale.ROOT)
+        val available = runCatching { engine.voices }.getOrNull()?.filter { voice ->
+            voice.locale?.language?.lowercase(Locale.ROOT) == targetLang && !voice.isNetworkConnectionRequired
+        }.orEmpty()
+        if (available.isEmpty()) return
+        val hints = if (wantFemale) listOf("female", "woman", "-f0", "_f0", "-f-", "_f-", "sfg", "tpd", "sfb")
+        else listOf("male", "man", "-m0", "_m0", "-m-", "_m-", "tpf", "iom", "iob")
+        val matched = available.firstOrNull { v ->
+            val name = v.name.lowercase(Locale.ROOT)
+            val feats = v.features.orEmpty().joinToString(" ").lowercase(Locale.ROOT)
+            if (wantMale && (name.contains("female") || feats.contains("female") || name.contains("woman"))) {
+                false
+            } else {
+                hints.any { h -> name.contains(h) || feats.contains(h) }
+            }
+        }
+        if (matched != null) {
+            runCatching {
+                engine.voice = matched
+                VoicePipelineLog.record("TTS_VOICE_SELECTED", "profile=$voiceProfileName voice=${matched.name}")
+            }
+        }
+    }
+
+    private fun speakImmediate(
+        text: String,
+        localeTag: String,
+        pitch: Float = 1.0f,
+        speechRate: Float = 1.0f,
+        voiceProfileName: String? = null
+    ) {
         if (isInPhoneCall()) {
             VoicePipelineLog.record("TTS_BLOCKED", "Active phone call")
-            _voiceState.value = VoiceUiState.Error("TTS paused during an active call.")
+            synchronized(ttsStateLock) { _ttsCompletionCounter.value = _ttsCompletionCounter.value + 1L }
+            if (!isListening()) {
+                _voiceState.value = VoiceUiState.Error("TTS paused during an active call.")
+            }
             return
         }
         val engine = tts ?: return
-        val requested = Locale.forLanguageTag(localeTag)
+        val normalizedTag = if (localeTag.equals("bn-Latn", ignoreCase = true)) "en-US" else localeTag
+        val requested = Locale.forLanguageTag(normalizedTag)
         var res = engine.setLanguage(requested)
         if (res == TextToSpeech.LANG_MISSING_DATA || res == TextToSpeech.LANG_NOT_SUPPORTED) {
             val baseLang = Locale.forLanguageTag(requested.language)
             res = engine.setLanguage(baseLang)
         }
         if (res == TextToSpeech.LANG_MISSING_DATA || res == TextToSpeech.LANG_NOT_SUPPORTED) {
-            VoicePipelineLog.record("TTS_LOCALE_FALLBACK", "Requested=$localeTag unavailable, using en-US")
-            res = engine.setLanguage(Locale.US)
+            if (requested.language.equals("en", ignoreCase = true)) {
+                VoicePipelineLog.record("TTS_LOCALE_FALLBACK", "Requested=$normalizedTag unavailable, using en-US")
+                res = engine.setLanguage(Locale.US)
+            } else {
+                VoicePipelineLog.record("TTS_ERROR", "Missing voice data for $normalizedTag")
+                synchronized(ttsStateLock) { _ttsCompletionCounter.value = _ttsCompletionCounter.value + 1L }
+                if (!isListening()) {
+                    _voiceState.value = VoiceUiState.Error("TTS voice data not installed for $normalizedTag. Install speech data in Android settings.")
+                }
+                return
+            }
         }
         if (res == TextToSpeech.LANG_MISSING_DATA || res == TextToSpeech.LANG_NOT_SUPPORTED) {
             VoicePipelineLog.record("TTS_ERROR", "No usable TTS voice data")
-            _voiceState.value = VoiceUiState.Error("TTS voice data unavailable for $localeTag.")
+            synchronized(ttsStateLock) { _ttsCompletionCounter.value = _ttsCompletionCounter.value + 1L }
+            if (!isListening()) {
+                _voiceState.value = VoiceUiState.Error("TTS voice data unavailable for $normalizedTag.")
+            }
             return
         }
+        selectPreferredVoice(engine, requested, voiceProfileName)
         engine.setPitch(pitch.coerceIn(0.6f, 1.8f))
         engine.setSpeechRate(speechRate.coerceIn(0.6f, 2.0f))
         requestAudioFocus()
-        val uttId = "sayan_tts_${++ttsGeneration}_${System.currentTimeMillis()}"
-        activeUtteranceId = uttId
-        VoicePipelineLog.record("TTS_SPEAK", "locale=$localeTag len=${text.length}")
+        val uttId = synchronized(ttsStateLock) {
+            "sayan_tts_${++ttsGeneration}_${System.currentTimeMillis()}".also { activeUtteranceId = it }
+        }
+        VoicePipelineLog.record("TTS_SPEAK", "locale=$normalizedTag profile=${voiceProfileName ?: "default"} bt=${hasBluetoothAudioRoute()} len=${text.length}")
         val speakRes = engine.speak(text, TextToSpeech.QUEUE_FLUSH, null, uttId)
         if (speakRes == TextToSpeech.SUCCESS) {
-            _isTtsSpeaking.value = true
+            synchronized(ttsStateLock) {
+                if (activeUtteranceId == uttId) _isTtsSpeaking.value = true
+            }
         } else {
-            activeUtteranceId = null
-            _isTtsSpeaking.value = false
+            synchronized(ttsStateLock) {
+                if (activeUtteranceId == uttId) activeUtteranceId = null
+                _isTtsSpeaking.value = false
+                _ttsCompletionCounter.value = _ttsCompletionCounter.value + 1L
+            }
             abandonAudioFocus()
             VoicePipelineLog.record("TTS_ERROR", "speak failed ($speakRes)")
         }
@@ -829,23 +1656,27 @@ class SpeechAndTtsManager(private val context: Context) {
         text: String,
         localeTag: String = "en-US",
         pitch: Float = 1.0f,
-        speechRate: Float = 1.0f
+        speechRate: Float = 1.0f,
+        voiceProfileName: String? = null
     ) {
         if (text.isBlank()) return
         if (tts == null || !ttsReady) {
-            pendingSpeak = PendingSpeech(text, localeTag, pitch, speechRate)
+            pendingSpeak = PendingSpeech(text, localeTag, pitch, speechRate, voiceProfileName)
             initTts()
             return
         }
-        speakImmediate(text, localeTag, pitch, speechRate)
+        speakImmediate(text, localeTag, pitch, speechRate, voiceProfileName)
     }
 
     fun stopSpeaking() {
-        val wasSpeaking = _isTtsSpeaking.value || pendingSpeak != null || activeUtteranceId != null
-        ttsGeneration++
-        activeUtteranceId = null
-        pendingSpeak = null
-        _isTtsSpeaking.value = false
+        val wasSpeaking = synchronized(ttsStateLock) {
+            val active = _isTtsSpeaking.value || pendingSpeak != null || activeUtteranceId != null
+            ttsGeneration++
+            activeUtteranceId = null
+            pendingSpeak = null
+            _isTtsSpeaking.value = false
+            active
+        }
         tts?.stop()
         if (!isListening()) abandonAudioFocus()
         if (wasSpeaking) {
@@ -854,61 +1685,157 @@ class SpeechAndTtsManager(private val context: Context) {
     }
 
     fun isListening(): Boolean =
-        _voiceState.value is VoiceUiState.Listening ||
-            _voiceState.value is VoiceUiState.PartialResult ||
-            _voiceState.value is VoiceUiState.Processing
+        !stoppedByUser && (speechRecognizer != null || pendingBargeInStart || pendingPreSpeechRetry) && (
+            _voiceState.value is VoiceUiState.Starting ||
+                _voiceState.value is VoiceUiState.Listening ||
+                _voiceState.value is VoiceUiState.PartialResult ||
+                _voiceState.value is VoiceUiState.Processing
+            )
 
-    fun startListening(languageTag: String = "en-US") {
+    fun startListening(
+        languageTag: String = "en-US",
+        silenceTimeoutMs: Long = 5_000L,
+        autoStopEnabled: Boolean = true
+    ) {
+        cancelAllTimers()
         stoppedByUser = false
+        speechStarted = false
+        receivedRmsEvent = false
+        lastRmsAboveThreshold = false
+        consecutiveHighRmsFrames = 0
+        lastPartialTranscript = ""
+        preSpeechRetryCount = 0
         lastRecognizedErrorCode = null
-        stopSpeaking() // Clean barge-in if TTS was speaking
+        configuredLanguageTag = languageTag
+        configuredSilenceTimeoutMs = silenceTimeoutMs.coerceIn(200L, 30_000L)
+        configuredAutoStopEnabled = autoStopEnabled
+        val wasTtsActive = _isTtsSpeaking.value || activeUtteranceId != null
+        stopSpeaking() // Clean barge-in if TTS was speaking (releases TTS audio focus)
+        abandonAudioFocus() // Let SpeechRecognizer acquire its own audio focus without self-canceling!
         val gen = ++listenGeneration
         if (isInPhoneCall()) {
+            destroyRecognizer()
+            _isMicActive.value = false
+            _sessionPhase.value = VoiceSessionPhase.IDLE
             VoicePipelineLog.record("MIC_BLOCKED", "In active call")
-            _voiceState.value = VoiceUiState.Error("Microphone unavailable while a phone call is active.")
+            _voiceState.value = VoiceUiState.Error("CALL_ACTIVE_MIC_BLOCKED: Microphone unavailable while a phone call is active.")
             return
         }
-        val permGranted = ContextCompat.checkSelfPermission(
-            context,
-            Manifest.permission.RECORD_AUDIO
-        ) == PackageManager.PERMISSION_GRANTED
-        if (!permGranted) {
+        if (!micPermissionChecker(context)) {
+            destroyRecognizer()
+            _isMicActive.value = false
+            _sessionPhase.value = VoiceSessionPhase.IDLE
             VoicePipelineLog.record("MIC_DENIED", "RECORD_AUDIO not granted")
-            _voiceState.value = VoiceUiState.Error("Microphone permission required — grant Mic access in Sayan Keyboard.")
+            _voiceState.value = VoiceUiState.Error("MIC_PERMISSION_DENIED: Grant Microphone permission in Sayan Keyboard.")
             return
         }
-        if (!SpeechRecognizer.isRecognitionAvailable(context)) {
+        if (!recognitionAvailabilityChecker(context)) {
+            destroyRecognizer()
+            _isMicActive.value = false
+            _sessionPhase.value = VoiceSessionPhase.IDLE
             VoicePipelineLog.record("MIC_UNAVAILABLE", "SpeechRecognizer unavailable")
-            _voiceState.value = VoiceUiState.Error("Speech recognition service is not available on this device.")
+            _voiceState.value = VoiceUiState.Error("SPEECH_RECOGNIZER_UNAVAILABLE: Speech recognition service is not available on this device.")
             return
         }
+        if (wasTtsActive) {
+            // Allow Android TTS audio track to finish releasing before opening SpeechRecognizer mic
+            pendingBargeInStart = true
+            activeBargeInGeneration = gen
+            _isMicActive.value = false
+            _sessionPhase.value = VoiceSessionPhase.WAITING_FOR_SPEECH
+            _voiceState.value = VoiceUiState.Starting
+            VoicePipelineLog.record("MIC_BARGE_IN_WAIT", "Draining TTS audio for ${BARGE_IN_TTS_DRAIN_MS}ms")
+            mainHandler.postDelayed(bargeInStartRunnable, BARGE_IN_TTS_DRAIN_MS)
+        } else {
+            runOnMain {
+                createAndStartRecognizer(
+                    gen = gen,
+                    languageTag = languageTag,
+                    autoStopEnabled = autoStopEnabled
+                )
+            }
+        }
+    }
+
+    private fun createAndStartRecognizer(
+        gen: Long,
+        languageTag: String,
+        autoStopEnabled: Boolean
+    ) {
+        if (gen != listenGeneration || stoppedByUser) return
         try {
-            val focusOk = requestAudioFocus()
-            VoicePipelineLog.record("MIC_START", "lang=$languageTag focus=$focusOk bt=${hasBluetoothAudioRoute()}")
-            speechRecognizer?.cancel()
-            speechRecognizer?.destroy()
-            val recognizer = SpeechRecognizer.createSpeechRecognizer(context)
+            VoicePipelineLog.record(
+                "MIC_START",
+                "lang=$languageTag timeout=${configuredSilenceTimeoutMs}ms autoStop=$autoStopEnabled retry=$preSpeechRetryCount bt=${hasBluetoothAudioRoute()}"
+            )
+            destroyRecognizer()
+            val recognizer = recognizerFactory(context)
             speechRecognizer = recognizer
-            recognizer.setRecognitionListener(object : RecognitionListener {
+            val listener = object : RecognitionListener {
                 override fun onReadyForSpeech(params: Bundle?) {
-                    if (gen != listenGeneration) {
+                    if (gen != listenGeneration || stoppedByUser) {
                         VoicePipelineLog.record("STALE_CALLBACK_IGNORED", "onReadyForSpeech")
                         return
                     }
-                    VoicePipelineLog.record("MIC_READY", "Ready for speech")
+                    mainHandler.removeCallbacks(readyWatchdogRunnable)
+                    VoicePipelineLog.record("MIC_READY", "Ready for speech (waiting for user)")
+                    _isMicActive.value = true
                     _voiceState.value = VoiceUiState.Listening
+                    // Do NOT start silence timeout here — user has not spoken yet!
+                    if (!speechStarted) {
+                        _sessionPhase.value = VoiceSessionPhase.WAITING_FOR_SPEECH
+                    }
                 }
-                override fun onBeginningOfSpeech() {}
-                override fun onRmsChanged(rmsdB: Float) {}
+                override fun onBeginningOfSpeech() {
+                    if (gen != listenGeneration || stoppedByUser) return
+                    mainHandler.removeCallbacks(readyWatchdogRunnable)
+                    speechStarted = true
+                    _isMicActive.value = true
+                    _sessionPhase.value = VoiceSessionPhase.SPEAKING_DETECTED
+                    cancelSilenceTimer()
+                    VoicePipelineLog.record("MIC_SPEECH_START", "Speech detected")
+                }
+                override fun onRmsChanged(rmsdB: Float) {
+                    if (gen != listenGeneration || stoppedByUser) return
+                    if (_voiceState.value is VoiceUiState.Processing) return
+                    receivedRmsEvent = true
+                    if (rmsdB >= VAD_RMS_THRESHOLD_DB) {
+                        consecutiveHighRmsFrames++
+                        // Require sustained voice energy so fan/AC pops never falsely arm silence timeout
+                        if (speechStarted || consecutiveHighRmsFrames >= VAD_REQUIRED_CONSECUTIVE_FRAMES) {
+                            lastRmsAboveThreshold = true
+                            if (!speechStarted) {
+                                speechStarted = true
+                                VoicePipelineLog.record("MIC_VAD_START", "rms=$rmsdB frames=$consecutiveHighRmsFrames")
+                            }
+                            _sessionPhase.value = VoiceSessionPhase.SPEAKING_DETECTED
+                            cancelSilenceTimer()
+                        }
+                    } else {
+                        consecutiveHighRmsFrames = 0
+                        lastRmsAboveThreshold = false
+                        if (speechStarted && configuredAutoStopEnabled) {
+                            // Silence AFTER speech started: arm countdown once (never reset by continuous silence)
+                            armSilenceCountdown(gen)
+                        }
+                    }
+                }
                 override fun onBufferReceived(buffer: ByteArray?) {}
                 override fun onEndOfSpeech() {
-                    if (gen != listenGeneration) {
+                    if (gen != listenGeneration || stoppedByUser) {
                         VoicePipelineLog.record("STALE_CALLBACK_IGNORED", "onEndOfSpeech")
                         return
                     }
+                    cancelSilenceTimer()
+                    mainHandler.removeCallbacks(preSpeechRetryRunnable)
+                    _isMicActive.value = false
+                    _sessionPhase.value = VoiceSessionPhase.PROCESSING
                     if (_voiceState.value is VoiceUiState.Listening || _voiceState.value is VoiceUiState.PartialResult) {
                         _voiceState.value = VoiceUiState.Processing
                     }
+                    activeProcessingGeneration = gen
+                    mainHandler.removeCallbacks(processingWatchdogRunnable)
+                    mainHandler.postDelayed(processingWatchdogRunnable, 8_000L)
                     VoicePipelineLog.record("MIC_END_OF_SPEECH", "Processing stream")
                 }
                 override fun onError(error: Int) {
@@ -916,26 +1843,62 @@ class SpeechAndTtsManager(private val context: Context) {
                         VoicePipelineLog.record("STALE_CALLBACK_IGNORED", "onError=$error")
                         return
                     }
+                    cancelAllTimers()
+                    val isPreSpeechEmpty = !speechStarted && (
+                        error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT ||
+                            error == SpeechRecognizer.ERROR_NO_MATCH
+                        )
+                    if (isPreSpeechEmpty && preSpeechRetryCount < maxPreSpeechRetries && !stoppedByUser) {
+                        preSpeechRetryCount++
+                        destroyRecognizer()
+                        pendingPreSpeechRetry = true
+                        _isMicActive.value = true
+                        _sessionPhase.value = VoiceSessionPhase.WAITING_FOR_SPEECH
+                        _voiceState.value = VoiceUiState.Listening
+                        activeRetryGeneration = gen
+                        VoicePipelineLog.record(
+                            "MIC_WAIT_FOR_FIRST_SPEECH",
+                            "Engine timed out before speech (code=$error); keeping session open retry=$preSpeechRetryCount/$maxPreSpeechRetries"
+                        )
+                        // Give real Android Speech Services breathing room to release audio before restarting
+                        mainHandler.postDelayed(preSpeechRetryRunnable, PRE_SPEECH_RETRY_DELAY_MS)
+                        return
+                    }
+
+                    // Rescue spoken partial transcript if recognizer emitted ERROR_NO_MATCH after speech started
+                    val rescuedPartial = lastPartialTranscript.trim()
+                    if (error == SpeechRecognizer.ERROR_NO_MATCH && rescuedPartial.isNotEmpty()) {
+                        lastRecognizedErrorCode = null
+                        destroyRecognizer()
+                        _isMicActive.value = false
+                        VoicePipelineLog.record("MIC_PARTIAL_RESCUE", "Rescued partial on NO_MATCH len=${rescuedPartial.length}")
+                        deliverTranscript(listOf(rescuedPartial))
+                        return
+                    }
+
                     lastRecognizedErrorCode = error
-                    try {
-                        speechRecognizer?.destroy()
-                        speechRecognizer = null
-                    } catch (_: Throwable) {}
-                    abandonAudioFocus()
-                    VoicePipelineLog.record("MIC_ERROR", "code=$error")
+                    destroyRecognizer()
+                    _isMicActive.value = false
+                    _sessionPhase.value = VoiceSessionPhase.IDLE
+                    VoicePipelineLog.record("MIC_ERROR", "code=$error speechStarted=$speechStarted")
+                    if (isPreSpeechEmpty) {
+                        // Bounded pre-speech window exhausted — stop cleanly back to Speak Now (no endless background mic)
+                        _voiceState.value = VoiceUiState.Idle
+                        return
+                    }
                     val msg = when (error) {
-                        SpeechRecognizer.ERROR_AUDIO -> "Audio recording error."
-                        SpeechRecognizer.ERROR_CLIENT -> "Voice request canceled — tap Voice to retry."
-                        SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "Microphone permission required."
-                        SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "Speech network error."
-                        SpeechRecognizer.ERROR_NO_MATCH -> "No speech recognized. Try again."
-                        SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "Recognizer is busy."
-                        SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "No speech heard before timeout."
-                        10 -> "Voice service is busy — wait a moment and retry." // ERROR_TOO_MANY_REQUESTS (API 31+)
-                        11 -> "Voice service disconnected — tap Voice to retry." // ERROR_SERVER_DISCONNECTED (API 31+)
-                        12 -> "Selected voice language is not supported by this phone's speech engine." // ERROR_LANGUAGE_NOT_SUPPORTED (API 31+)
-                        13 -> "Voice language pack not downloaded — install speech data in Android settings." // ERROR_LANGUAGE_UNAVAILABLE (API 31+)
-                        else -> "Speech recognition error ($error)."
+                        SpeechRecognizer.ERROR_AUDIO -> "AUDIO_ERROR: Audio recording error."
+                        SpeechRecognizer.ERROR_CLIENT -> "SPEECH_CLIENT_ERROR: Voice request canceled — tap Speak Now to retry."
+                        SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "MIC_PERMISSION_DENIED: Microphone permission required."
+                        SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "NETWORK_ERROR: Speech network error."
+                        SpeechRecognizer.ERROR_NO_MATCH -> "NO_MATCH: No speech recognized. Try again."
+                        SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "RECOGNIZER_BUSY: Recognizer is busy."
+                        SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "SPEECH_TIMEOUT: No speech heard. Tap Speak Now to retry."
+                        10 -> "SPEECH_RATE_LIMITED: Voice service is busy — wait a moment and retry." // ERROR_TOO_MANY_REQUESTS (API 31+)
+                        11 -> "SPEECH_RECOGNIZER_UNAVAILABLE: Voice service disconnected — tap Speak Now to retry." // ERROR_SERVER_DISCONNECTED (API 31+)
+                        12 -> "LANGUAGE_NOT_SUPPORTED ($configuredLanguageTag): Selected voice language is not supported by this phone's speech engine." // ERROR_LANGUAGE_NOT_SUPPORTED (API 31+)
+                        13 -> "LANGUAGE_PACK_MISSING ($configuredLanguageTag): Voice language pack not downloaded — install speech data in Android settings." // ERROR_LANGUAGE_UNAVAILABLE (API 31+)
+                        else -> "SPEECH_ERROR_$error: Speech recognition error ($error)."
                     }
                     _voiceState.value = VoiceUiState.Error(msg)
                 }
@@ -944,26 +1907,28 @@ class SpeechAndTtsManager(private val context: Context) {
                         VoicePipelineLog.record("STALE_CALLBACK_IGNORED", "onResults")
                         return
                     }
+                    cancelAllTimers()
                     lastRecognizedErrorCode = null
-                    try {
-                        speechRecognizer?.destroy()
-                        speechRecognizer = null
-                    } catch (_: Throwable) {}
-                    abandonAudioFocus()
-                    val candidates = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION).orEmpty()
-                    val (selected, cmd) = VoiceCommandParser.parseBest(candidates)
-                    if (selected.isBlank()) {
-                        VoicePipelineLog.record("MIC_EMPTY", "Empty transcript")
-                        _voiceState.value = VoiceUiState.Error("No speech recognized.")
+                    destroyRecognizer()
+                    _isMicActive.value = false
+                    val rawCandidates = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION).orEmpty()
+                    val scores = results?.getFloatArray(SpeechRecognizer.CONFIDENCE_SCORES)
+                    val rankedCandidates = if (scores != null && scores.size == rawCandidates.size && rawCandidates.size > 1) {
+                        rawCandidates.indices
+                            .sortedByDescending { idx -> if (scores[idx].isNaN()) -1f else scores[idx] }
+                            .map { rawCandidates[it] }
                     } else {
-                        val rescued = candidates.firstOrNull()?.trim() != selected
-                        val formatted = if (cmd == null) VoiceCommandParser.applyVoicePunctuation(selected) else selected
-                        VoicePipelineLog.record(
-                            "MIC_RESULT",
-                            "intent=${cmd?.let { it::class.simpleName } ?: "Dictation"} len=${formatted.length} rescued=$rescued"
-                        )
-                        _voiceState.value = VoiceUiState.FinalResult(formatted, cmd)
+                        rawCandidates
                     }
+                    val fallback = lastPartialTranscript.trim()
+                    val effective = if (rankedCandidates.any { it.isNotBlank() }) {
+                        rankedCandidates
+                    } else if (fallback.isNotEmpty()) {
+                        listOf(fallback)
+                    } else {
+                        emptyList()
+                    }
+                    deliverTranscript(effective)
                 }
                 override fun onPartialResults(partialResults: Bundle?) {
                     if (gen != listenGeneration || stoppedByUser) {
@@ -973,31 +1938,57 @@ class SpeechAndTtsManager(private val context: Context) {
                     val partial = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                         ?.firstOrNull().orEmpty()
                     if (partial.isNotBlank()) {
+                        speechStarted = true
+                        lastPartialTranscript = partial
+                        _isMicActive.value = true
                         _voiceState.value = VoiceUiState.PartialResult(partial)
+                        if (receivedRmsEvent && lastRmsAboveThreshold) {
+                            // User is still actively speaking: keep silence countdown canceled until silence begins
+                            _sessionPhase.value = VoiceSessionPhase.SPEAKING_DETECTED
+                            cancelSilenceTimer()
+                        } else {
+                            // Fallback when recognizer does not emit RMS or partial arrived after silence RMS
+                            restartSilenceCountdown(gen)
+                        }
                     }
                 }
                 override fun onEvent(eventType: Int, params: Bundle?) {}
-            })
+            }
+            activeListenerForTest = listener
+            recognizer.setRecognitionListener(listener)
+            val possibleSilenceMs = (configuredSilenceTimeoutMs - 500L).coerceIn(
+                configuredSilenceTimeoutMs.coerceAtMost(1_000L),
+                configuredSilenceTimeoutMs
+            )
+            val minSpeechLengthMs = 3_000L.coerceAtMost(configuredSilenceTimeoutMs)
             val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE, languageTag)
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, languageTag)
+                // Do NOT force EXTRA_ONLY_RETURN_LANGUAGE_PREFERENCE=true: it triggers Error 12/13 on bn-BD/hi-IN/ar-SA
+                // and prevents natural mixed Bangla-English dictation on real Android Speech Services.
                 putExtra(RecognizerIntent.EXTRA_ONLY_RETURN_LANGUAGE_PREFERENCE, false)
                 putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-                putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
-                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1500L)
-                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1200L)
-                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 1200L)
+                putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, configuredSilenceTimeoutMs)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, possibleSilenceMs)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, minSpeechLengthMs)
             }
-            _voiceState.value = VoiceUiState.Listening
+            // Honest state: do NOT report _isMicActive=true or "Listening..." until onReadyForSpeech() fires!
+            _isMicActive.value = false
+            _sessionPhase.value = VoiceSessionPhase.WAITING_FOR_SPEECH
+            _voiceState.value = VoiceUiState.Starting
+            activeReadyGeneration = gen
+            mainHandler.removeCallbacks(readyWatchdogRunnable)
+            mainHandler.postDelayed(readyWatchdogRunnable, READY_WATCHDOG_MS)
+            // CRITICAL: Do NOT call scheduleSilenceTimer() here — wait until speech is detected!
             recognizer.startListening(intent)
         } catch (e: Exception) {
             if (gen == listenGeneration) {
-                try {
-                    speechRecognizer?.destroy()
-                    speechRecognizer = null
-                } catch (_: Throwable) {}
-                abandonAudioFocus()
+                cancelAllTimers()
+                destroyRecognizer()
+                _isMicActive.value = false
+                _sessionPhase.value = VoiceSessionPhase.IDLE
                 VoicePipelineLog.record("MIC_EXCEPTION", e::class.simpleName ?: "Exception")
                 _voiceState.value = VoiceUiState.Error(e.localizedMessage ?: "Failed to start voice input.")
             }
@@ -1007,13 +1998,18 @@ class SpeechAndTtsManager(private val context: Context) {
     fun isStoppedByUser(): Boolean = stoppedByUser
 
     fun stopListening() {
+        cancelAllTimers()
         stoppedByUser = true
+        speechStarted = false
+        receivedRmsEvent = false
+        lastRmsAboveThreshold = false
+        consecutiveHighRmsFrames = 0
+        lastPartialTranscript = ""
+        preSpeechRetryCount = 0
         listenGeneration++
-        try {
-            speechRecognizer?.cancel()
-            speechRecognizer?.destroy()
-            speechRecognizer = null
-        } catch (_: Throwable) {}
+        runOnMain { destroyRecognizer() }
+        _isMicActive.value = false
+        _sessionPhase.value = VoiceSessionPhase.IDLE
         abandonAudioFocus()
         if (_voiceState.value != VoiceUiState.Idle) {
             _voiceState.value = VoiceUiState.Idle
@@ -1022,13 +2018,18 @@ class SpeechAndTtsManager(private val context: Context) {
     }
 
     fun cancelListening() {
+        cancelAllTimers()
         stoppedByUser = true
+        speechStarted = false
+        receivedRmsEvent = false
+        lastRmsAboveThreshold = false
+        consecutiveHighRmsFrames = 0
+        lastPartialTranscript = ""
+        preSpeechRetryCount = 0
         listenGeneration++
-        try {
-            speechRecognizer?.cancel()
-            speechRecognizer?.destroy()
-            speechRecognizer = null
-        } catch (_: Throwable) {}
+        runOnMain { destroyRecognizer() }
+        _isMicActive.value = false
+        _sessionPhase.value = VoiceSessionPhase.IDLE
         abandonAudioFocus()
         if (_voiceState.value != VoiceUiState.Idle) {
             _voiceState.value = VoiceUiState.Idle
@@ -1037,21 +2038,47 @@ class SpeechAndTtsManager(private val context: Context) {
     }
 
     fun resetVoiceState() {
+        cancelAllTimers()
+        speechStarted = false
+        receivedRmsEvent = false
+        lastRmsAboveThreshold = false
+        consecutiveHighRmsFrames = 0
+        lastPartialTranscript = ""
+        _isMicActive.value = false
+        _sessionPhase.value = VoiceSessionPhase.IDLE
         _voiceState.value = VoiceUiState.Idle
+    }
+
+    companion object {
+        internal const val VAD_RMS_THRESHOLD_DB = 4.5f
+        internal const val VAD_REQUIRED_CONSECUTIVE_FRAMES = 2
+        internal const val PRE_SPEECH_RETRY_DELAY_MS = 350L
+        internal const val BARGE_IN_TTS_DRAIN_MS = 150L
+        internal const val READY_WATCHDOG_MS = 7_500L
     }
 
     fun release() {
         try {
+            cancelAllTimers()
+            stoppedByUser = true
+            speechStarted = false
+            receivedRmsEvent = false
+            lastRmsAboveThreshold = false
+            lastPartialTranscript = ""
+            preSpeechRetryCount = 0
             listenGeneration++
             stopSpeaking()
-            speechRecognizer?.cancel()
-            speechRecognizer?.destroy()
-            speechRecognizer = null
+            runOnMain { destroyRecognizer() }
+            abandonAudioFocus()
+            _isMicActive.value = false
+            _sessionPhase.value = VoiceSessionPhase.IDLE
             tts?.shutdown()
             tts = null
             ttsReady = false
             _voiceState.value = VoiceUiState.Idle
-        } catch (_: Throwable) {}
+        } catch (e: Throwable) {
+            VoicePipelineLog.record("VOICE_RELEASE_ERR", e.javaClass.simpleName)
+        }
     }
 }
 
@@ -1081,8 +2108,30 @@ object DocumentMediaLoader {
             }
             context.contentResolver.openInputStream(uri)?.use { stream ->
                 val sampled = BitmapFactory.decodeStream(stream, null, decodeOpts) ?: return null
-                val scaled = scaleDown(sampled, maxDim)
-                if (scaled !== sampled) sampled.recycle()
+                val orientation = runCatching {
+                    context.contentResolver.openInputStream(uri)?.use { exifStream ->
+                        android.media.ExifInterface(exifStream).getAttributeInt(
+                            android.media.ExifInterface.TAG_ORIENTATION,
+                            android.media.ExifInterface.ORIENTATION_NORMAL
+                        )
+                    } ?: android.media.ExifInterface.ORIENTATION_NORMAL
+                }.getOrDefault(android.media.ExifInterface.ORIENTATION_NORMAL)
+                val rotationDeg = when (orientation) {
+                    android.media.ExifInterface.ORIENTATION_ROTATE_90 -> 90f
+                    android.media.ExifInterface.ORIENTATION_ROTATE_180 -> 180f
+                    android.media.ExifInterface.ORIENTATION_ROTATE_270 -> 270f
+                    else -> 0f
+                }
+                val oriented = if (rotationDeg == 0f) {
+                    sampled
+                } else {
+                    val m = android.graphics.Matrix().apply { postRotate(rotationDeg) }
+                    val r = Bitmap.createBitmap(sampled, 0, 0, sampled.width, sampled.height, m, true)
+                    if (r !== sampled) sampled.recycle()
+                    r
+                }
+                val scaled = scaleDown(oriented, maxDim)
+                if (scaled !== oriented) oriented.recycle()
                 scaled
             }
         } catch (_: Throwable) {
@@ -1096,10 +2145,13 @@ object DocumentMediaLoader {
 
         if (mime.contains("pdf") || displayName.endsWith(".pdf", ignoreCase = true)) {
             val pages = mutableListOf<Bitmap>()
+            var pdfError: String? = null
+            var totalPages = 0
             try {
                 context.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
                     PdfRenderer(pfd).use { renderer ->
-                        val count = renderer.pageCount.coerceAtMost(4)
+                        totalPages = renderer.pageCount
+                        val count = totalPages.coerceAtMost(4)
                         for (i in 0 until count) {
                             renderer.openPage(i).use { page ->
                                 val width = (page.width * 1.5f).toInt().coerceIn(400, 1400)
@@ -1112,19 +2164,28 @@ object DocumentMediaLoader {
                         }
                     }
                 }
-            } catch (_: Throwable) {}
+            } catch (e: Throwable) {
+                pdfError = e.localizedMessage ?: e::class.simpleName ?: "Unreadable PDF"
+            }
+            val summary = when {
+                pdfError != null -> "PDF load failed: $pdfError"
+                totalPages > pages.size -> "PDF document loaded (${pages.size} of $totalPages page(s) rendered; preview capped at 4 pages)."
+                else -> "PDF document loaded (${pages.size} rendered page(s) ready for vision OCR & understanding)."
+            }
             return DocumentLoadResult(
                 fileName = displayName,
                 pageImages = pages,
-                extractedText = "PDF document loaded (${pages.size} rendered page(s) ready for vision OCR & understanding)."
+                extractedText = summary
             )
         }
 
-        // Plain text / markdown / CSV / JSON
+        // Plain text / markdown / CSV / JSON (UTF-8 explicit, bounded to 300 lines)
         val sb = StringBuilder()
+        var truncated = false
+        var readError: String? = null
         try {
             context.contentResolver.openInputStream(uri)?.use { stream ->
-                BufferedReader(InputStreamReader(stream)).use { reader ->
+                BufferedReader(InputStreamReader(stream, Charsets.UTF_8)).use { reader ->
                     var lines = 0
                     var line = reader.readLine()
                     while (line != null && lines < 300) {
@@ -1132,14 +2193,22 @@ object DocumentMediaLoader {
                         lines++
                         line = reader.readLine()
                     }
+                    if (line != null) truncated = true
                 }
-            }
-        } catch (_: Throwable) {}
+            } ?: run { readError = "Could not open document stream." }
+        } catch (e: Throwable) {
+            readError = e.localizedMessage ?: e::class.simpleName ?: "Document read error"
+        }
 
+        val text = when {
+            readError != null -> "Document load failed: $readError"
+            truncated -> sb.toString().trim() + "\n\n[Preview truncated at 300 lines]"
+            else -> sb.toString().trim()
+        }
         return DocumentLoadResult(
             fileName = displayName,
             pageImages = emptyList(),
-            extractedText = sb.toString().trim()
+            extractedText = text
         )
     }
 

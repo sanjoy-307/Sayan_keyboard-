@@ -33,6 +33,7 @@ import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.Keyboard
 import androidx.compose.material.icons.filled.Language
+import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.SettingsInputComponent
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Warning
@@ -79,6 +80,7 @@ import com.example.core.language.KeyboardLayoutKind
 import com.example.core.multimodal.VoiceUiState
 import com.example.ime.LipiKeyboardPanel
 import com.example.ui.LipiStudioViewModel
+import com.example.ui.components.UniversalVoiceHomeDialog
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 
@@ -101,6 +103,7 @@ fun StudioSandboxScreen(
 
     var permissionNotice by remember { mutableStateOf<String?>(null) }
     var pendingUvMicInsert by remember { mutableStateOf<Boolean?>(null) }
+    var showUniversalVoiceDialog by remember { mutableStateOf(false) }
 
     val micPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -118,17 +121,12 @@ fun StudioSandboxScreen(
                     hostEpoch = viewModel.keyboardController.currentHostAttachEpoch()
                 )
             } else {
-                val tag = when (keyboardState.activeLayout) {
-                    KeyboardLayoutKind.BANGLA_PHONETIC,
-                    KeyboardLayoutKind.BANGLA_FIXED,
-                    KeyboardLayoutKind.BANGLA_PROVAT,
-                    KeyboardLayoutKind.BANGLA_NATIONAL,
-                    KeyboardLayoutKind.BANGLA_CUSTOM -> "bn-BD"
-                    KeyboardLayoutKind.HINDI_DEVANAGARI -> "hi-IN"
-                    KeyboardLayoutKind.ARABIC_STANDARD -> "ar-SA"
-                    else -> "en-US"
-                }
-                viewModel.speechTts.startListening(tag)
+                val tag = prefs.resolveVoiceLocale(keyboardState.activeLayout)
+                viewModel.speechTts.startListening(
+                    languageTag = tag,
+                    silenceTimeoutMs = prefs.voiceSilenceTimeoutSec * 1000L,
+                    autoStopEnabled = prefs.voiceAutoStopEnabled
+                )
             }
         } else {
             permissionNotice = context.getString(R.string.voice_permission_rationale)
@@ -218,7 +216,7 @@ fun StudioSandboxScreen(
                         color = Color.White
                     )
                     Text(
-                        text = "Bangla (Avro/Provat/National) • English • Banglish • 200+ Languages\nOn-Device Edge + Gemini AI",
+                        text = "Bangla (Avro/Provat/National) • English • Banglish • 200+ Languages\nOn-Device Edge + Sayan AI",
                         style = MaterialTheme.typography.bodyMedium,
                         color = Color(0xFFCBD5E1)
                     )
@@ -330,7 +328,26 @@ fun StudioSandboxScreen(
                         Text("2. Select IME", maxLines = 1)
                     }
                 }
+                FilledTonalButton(
+                    onClick = { showUniversalVoiceDialog = true },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("sandbox_open_uv_btn"),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp)
+                ) {
+                    Icon(Icons.Default.Mic, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Universal Voice (Movie, Drama, Video, Meeting)", maxLines = 1)
+                }
             }
+        }
+
+        if (showUniversalVoiceDialog) {
+            UniversalVoiceHomeDialog(
+                viewModel = viewModel,
+                onDismiss = { showUniversalVoiceDialog = false },
+                onOpenCameraOcrTab = { showUniversalVoiceDialog = false }
+            )
         }
 
         // Live Interactive Keyboard Sandbox
@@ -441,7 +458,8 @@ fun StudioSandboxScreen(
                         .testTag("sandbox_text_field")
                 )
 
-                if (voiceState is VoiceUiState.Listening ||
+                if (voiceState is VoiceUiState.Starting ||
+                    voiceState is VoiceUiState.Listening ||
                     voiceState is VoiceUiState.PartialResult ||
                     voiceState is VoiceUiState.Processing ||
                     voiceState is VoiceUiState.Error
@@ -458,11 +476,12 @@ fun StudioSandboxScreen(
                         Spacer(Modifier.width(6.dp))
                         Text(
                             text = when (val vs = voiceState) {
-                                is VoiceUiState.Listening -> "Listening... speak now"
-                                is VoiceUiState.Processing -> "Processing speech..."
-                                is VoiceUiState.PartialResult -> "Hearing: ${vs.text}"
+                                is VoiceUiState.Starting -> "Starting mic..."
+                                is VoiceUiState.Listening -> "Listening..."
+                                is VoiceUiState.Processing -> "Processing..."
+                                is VoiceUiState.PartialResult -> "Listening... ${vs.text}"
                                 is VoiceUiState.Error -> vs.message
-                                else -> ""
+                                else -> com.example.core.multimodal.voiceStatusLabel(vs, isTtsSpeaking)
                             },
                             style = MaterialTheme.typography.bodyMedium
                         )
@@ -477,15 +496,15 @@ fun StudioSandboxScreen(
                     )
                 }
 
+                val micActive by viewModel.speechTts.isMicActive.collectAsStateWithLifecycle()
                 LipiKeyboardPanel(
                     uiState = keyboardState,
                     preferences = prefs,
                     clipboardItems = clips,
                     controller = viewModel.keyboardController,
-                    isVoiceListening = voiceState is VoiceUiState.Listening ||
-                        voiceState is VoiceUiState.PartialResult ||
-                        voiceState is VoiceUiState.Processing,
+                    isVoiceListening = micActive && !isTtsSpeaking,
                     isTtsSpeaking = isTtsSpeaking,
+                    voiceStatusText = com.example.core.multimodal.voiceStatusLabel(voiceState, isTtsSpeaking),
                     onVoiceTap = {
                         if (viewModel.speechTts.isListening()) {
                             viewModel.speechTts.stopListening()
@@ -498,17 +517,12 @@ fun StudioSandboxScreen(
                                 Manifest.permission.RECORD_AUDIO
                             ) == PackageManager.PERMISSION_GRANTED
                             if (granted) {
-                                val tag = when (keyboardState.activeLayout) {
-                                    KeyboardLayoutKind.BANGLA_PHONETIC,
-                                    KeyboardLayoutKind.BANGLA_FIXED,
-                                    KeyboardLayoutKind.BANGLA_PROVAT,
-                                    KeyboardLayoutKind.BANGLA_NATIONAL,
-                                    KeyboardLayoutKind.BANGLA_CUSTOM -> "bn-BD"
-                                    KeyboardLayoutKind.HINDI_DEVANAGARI -> "hi-IN"
-                                    KeyboardLayoutKind.ARABIC_STANDARD -> "ar-SA"
-                                    else -> "en-US"
-                                }
-                                viewModel.speechTts.startListening(tag)
+                                val tag = prefs.resolveVoiceLocale(keyboardState.activeLayout)
+                                viewModel.speechTts.startListening(
+                                    languageTag = tag,
+                                    silenceTimeoutMs = prefs.voiceSilenceTimeoutSec * 1000L,
+                                    autoStopEnabled = prefs.voiceAutoStopEnabled
+                                )
                             } else {
                                 micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
                             }
@@ -523,10 +537,14 @@ fun StudioSandboxScreen(
                             if (draftToSpeak.isEmpty()) {
                                 viewModel.keyboardController.showInlineStatus("Type or paste text first to speak aloud.")
                             } else {
+                                val detected = keyboardState.languageDetection.languageCode
+                                val activeLayout = keyboardState.activeLayout
                                 val locale = when {
-                                    keyboardState.languageDetection.languageCode.startsWith("bn") -> "bn-BD"
-                                    keyboardState.languageDetection.languageCode.startsWith("hi") -> "hi-IN"
-                                    keyboardState.languageDetection.languageCode.startsWith("ar") -> "ar-SA"
+                                    detected.startsWith("bn") -> "bn-BD"
+                                    detected.startsWith("hi") -> "hi-IN"
+                                    detected.startsWith("ar") -> "ar-SA"
+                                    activeLayout != com.example.core.language.KeyboardLayoutKind.BANGLISH_HYBRID ->
+                                        prefs.resolveVoiceLocale(activeLayout)
                                     else -> "en-US"
                                 }
                                 viewModel.speechTts.speak(draftToSpeak, locale)
@@ -567,6 +585,7 @@ fun StudioSandboxScreen(
                         }
                     },
                     onUpdatePrefs = { transform -> viewModel.updatePrefs(transform) },
+                    onPasteForSmartReply = { viewModel.readClipboardForSmartReply() },
                     modifier = Modifier.clip(RoundedCornerShape(14.dp))
                 )
             }

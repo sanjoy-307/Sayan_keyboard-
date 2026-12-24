@@ -36,6 +36,7 @@ object SwipeGestureDecoder {
         layout: KeyboardLayoutKind,
         centers: List<KeyCenter> = defaultQwertyCenters
     ): List<String> {
+        if (!layout.usesQwertyKeys) return emptyList()
         if (points.size < 2) return emptyList()
 
         // Resample points to smooth noisy touch input
@@ -73,13 +74,8 @@ object SwipeGestureDecoder {
             .take(3)
 
         return when (layout) {
-            KeyboardLayoutKind.BANGLA_PHONETIC,
-            KeyboardLayoutKind.BANGLA_PROVAT,
-            KeyboardLayoutKind.BANGLA_NATIONAL,
-            KeyboardLayoutKind.BANGLA_CUSTOM -> candidates.map { BanglishTransliterator.transliterateWord(it) }
-            KeyboardLayoutKind.BANGLISH_HYBRID -> candidates.map {
-                if (BanglishTransliterator.isLikelyEnglishWord(it)) it else BanglishTransliterator.transliterateWord(it)
-            }
+            KeyboardLayoutKind.BANGLA_PHONETIC -> candidates.map { BanglishTransliterator.transliterateWord(it) }
+            KeyboardLayoutKind.BANGLISH_HYBRID -> candidates
             else -> candidates
         }
     }
@@ -122,10 +118,25 @@ object SwipeGestureDecoder {
     }
 
     private fun resample(points: List<SwipePoint>, targetCount: Int): List<SwipePoint> {
-        if (points.size <= 2) return points
+        if (points.size < 2 || targetCount <= 1) return points
+        val cumDist = FloatArray(points.size)
+        for (i in 1 until points.size) {
+            cumDist[i] = cumDist[i - 1] + hypot(points[i].x - points[i - 1].x, points[i].y - points[i - 1].y)
+        }
+        val totalDist = cumDist.last()
+        if (totalDist <= 1e-5f) return List(targetCount) { points.first() }
         return List(targetCount) { i ->
-            val idx = (i * points.lastIndex) / (targetCount - 1)
-            points[idx]
+            val targetD = (i.toFloat() / (targetCount - 1)) * totalDist
+            var seg = 0
+            while (seg < cumDist.lastIndex - 1 && cumDist[seg + 1] < targetD) {
+                seg++
+            }
+            val segLen = (cumDist[seg + 1] - cumDist[seg]).coerceAtLeast(1e-5f)
+            val t = ((targetD - cumDist[seg]) / segLen).coerceIn(0f, 1f)
+            SwipePoint(
+                x = points[seg].x + (points[seg + 1].x - points[seg].x) * t,
+                y = points[seg].y + (points[seg + 1].y - points[seg].y) * t
+            )
         }
     }
 }

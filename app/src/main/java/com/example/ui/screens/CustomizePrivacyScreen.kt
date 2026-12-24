@@ -45,8 +45,18 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.compose.material.icons.filled.Fingerprint
+import androidx.compose.ui.platform.LocalContext
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import com.example.core.security.AppLockManager
+import com.example.core.security.BiometricStatus
 import com.example.core.security.KeystoreCryptoEngine
 import com.example.ui.LipiStudioViewModel
+import com.example.ui.components.AiProviderPoolCard
 import com.example.ui.components.UniversalVoiceSettingsCard
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -121,8 +131,8 @@ fun CustomizePrivacyScreen(
                                     Icon(Icons.Default.Lock, contentDescription = null, modifier = Modifier.size(18.dp))
                                     Spacer(Modifier.width(8.dp))
                                     Text(
-                                        text = if (hardwareKeystore) "AES-256-GCM Hardware AndroidKeyStore Vault Active"
-                                        else "AES-256-GCM Vault Active",
+                                        text = if (hardwareKeystore) "AES-256-GCM Hardware AndroidKeyStore Field Encryption Active"
+                                        else "AES-256-GCM Field Encryption (Keystore status unavailable in this runtime)",
                                         style = MaterialTheme.typography.labelLarge
                                     )
                                 }
@@ -131,7 +141,7 @@ fun CustomizePrivacyScreen(
                             ToggleRow("Incognito / Private Keyboard Mode", prefs.incognitoMode, "privacy_incognito_switch") { v ->
                                 viewModel.updatePrefs { it.copy(incognitoMode = v) }
                             }
-                            ToggleRow("Allow Cloud Gemini AI (User Control)", prefs.allowCloudAi, "privacy_cloud_switch") { v ->
+                            ToggleRow("Allow Cloud Sayan AI (User Control)", prefs.allowCloudAi, "privacy_cloud_switch") { v ->
                                 viewModel.updatePrefs { it.copy(allowCloudAi = v) }
                             }
                             ToggleRow("Auto-Block & Mask Sensitive Data", prefs.autoBlockSensitiveData, "privacy_sensitive_switch") { v ->
@@ -179,7 +189,76 @@ fun CustomizePrivacyScreen(
                         }
                     }
 
+                    AppLockSettingsCard(viewModel = viewModel, prefs = prefs)
+
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                        shape = RoundedCornerShape(18.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Text("Voice Settings & Performance Mode", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                            Text("Silence Timeout (auto-stop when no new speech arrives)", style = MaterialTheme.typography.labelLarge)
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                listOf(5 to "5 sec (Default)", 10 to "10 sec").forEach { (sec, label) ->
+                                    FilterChip(
+                                        selected = prefs.voiceSilenceTimeoutSec == sec,
+                                        onClick = { viewModel.updatePrefs { it.copy(voiceSilenceTimeoutSec = sec) } },
+                                        label = { Text(label) },
+                                        modifier = Modifier.testTag("voice_timeout_${sec}s")
+                                    )
+                                }
+                            }
+                            ToggleRow(
+                                "Auto-stop Mic on Silence",
+                                prefs.voiceAutoStopEnabled,
+                                "voice_auto_stop_switch"
+                            ) { v ->
+                                viewModel.updatePrefs { it.copy(voiceAutoStopEnabled = v) }
+                            }
+                            Text("Voice Recognition Language", style = MaterialTheme.typography.labelLarge)
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                listOf(
+                                    "AUTO" to "Auto (Active)",
+                                    "en-US" to "English",
+                                    "bn-BD" to "বাংলা",
+                                    "hi-IN" to "हिन्दी",
+                                    "ar-SA" to "العربية"
+                                ).forEach { (tag, label) ->
+                                    FilterChip(
+                                        selected = prefs.voiceLanguageOverride == tag,
+                                        onClick = { viewModel.updatePrefs { it.copy(voiceLanguageOverride = tag) } },
+                                        label = { Text(label) },
+                                        modifier = Modifier.testTag("voice_lang_${tag.lowercase()}")
+                                    )
+                                }
+                            }
+                            ToggleRow(
+                                "Performance Mode (reduced animations & lighter suggestions)",
+                                prefs.performanceModeEnabled,
+                                "performance_mode_switch"
+                            ) { v ->
+                                viewModel.updatePrefs { it.copy(performanceModeEnabled = v) }
+                            }
+                            Surface(color = MaterialTheme.colorScheme.surfaceVariant, shape = RoundedCornerShape(10.dp)) {
+                                Text(
+                                    text = "User Data Isolation: Sensitive note and clipboard bodies are encrypted with AES-256-GCM (AndroidKeyStore). Metadata, settings, and local dictionary stay in app-private storage with Android cloud backup disabled (not full-DB SQLCipher).",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(10.dp)
+                                )
+                            }
+                        }
+                    }
+
                     UniversalVoiceSettingsCard(viewModel = viewModel)
+
+                    AiProviderPoolCard(viewModel = viewModel)
 
                     Card(
                         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -340,6 +419,194 @@ fun CustomizePrivacyScreen(
                             }
                         }
                     }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AppLockSettingsCard(
+    viewModel: LipiStudioViewModel,
+    prefs: com.example.data.local.KeyboardPreferences
+) {
+    val context = LocalContext.current
+    val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+    var biometricStatus by remember(context) { mutableStateOf(AppLockManager.canAuthenticateBiometric(context)) }
+    DisposableEffect(lifecycleOwner, context) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                biometricStatus = AppLockManager.canAuthenticateBiometric(context)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+    val lockError by viewModel.appLockError.collectAsStateWithLifecycle()
+
+    var currentPin by remember { mutableStateOf("") }
+    var newPin by remember { mutableStateOf("") }
+    var confirmPin by remember { mutableStateOf("") }
+    var statusMessage by remember { mutableStateOf<String?>(null) }
+
+    val configured = prefs.isAppLockConfigured()
+
+    Card(
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        shape = RoundedCornerShape(18.dp),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Default.Fingerprint, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                Spacer(Modifier.width(8.dp))
+                Text("App Lock & Biometric Authentication", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+            }
+
+            Surface(color = MaterialTheme.colorScheme.surfaceVariant, shape = RoundedCornerShape(10.dp)) {
+                Text(
+                    text = if (configured) {
+                        "Active • Salted PBKDF2 PIN Lock • ${biometricStatus.label}"
+                    } else {
+                        "Off • Set a 4–8 digit PIN to protect Sayan Keyboard settings & saved vault data"
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(10.dp)
+                )
+            }
+
+            if (configured) {
+                OutlinedTextField(
+                    value = currentPin,
+                    onValueChange = { currentPin = it.filter { c -> c in '0'..'9' }.take(AppLockManager.MAX_PIN_LENGTH) },
+                    label = { Text("Current PIN") },
+                    singleLine = true,
+                    visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("applock_current_pin_input")
+                )
+            }
+
+            OutlinedTextField(
+                value = newPin,
+                onValueChange = { newPin = it.filter { c -> c in '0'..'9' }.take(AppLockManager.MAX_PIN_LENGTH) },
+                label = { Text(if (configured) "New PIN (4–8 digits)" else "Create PIN (4–8 digits)") },
+                singleLine = true,
+                visualTransformation = PasswordVisualTransformation(),
+                keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("applock_new_pin_input")
+            )
+
+            OutlinedTextField(
+                value = confirmPin,
+                onValueChange = { confirmPin = it.filter { c -> c in '0'..'9' }.take(AppLockManager.MAX_PIN_LENGTH) },
+                label = { Text("Confirm PIN") },
+                singleLine = true,
+                visualTransformation = PasswordVisualTransformation(),
+                keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("applock_confirm_pin_input")
+            )
+
+            if (configured) {
+                ToggleRow(
+                    "Enable Biometric Unlock (Fingerprint / Face)",
+                    prefs.biometricUnlockEnabled,
+                    "applock_biometric_switch"
+                ) { enabled ->
+                    if (enabled && biometricStatus != BiometricStatus.AVAILABLE) {
+                        statusMessage = biometricStatus.label
+                    } else {
+                        viewModel.setBiometricUnlockEnabled(enabled)
+                        statusMessage = if (enabled) "Biometric unlock enabled." else "Biometric unlock disabled."
+                    }
+                }
+            }
+
+            val message = statusMessage ?: lockError
+            if (!message.isNullOrBlank()) {
+                Text(
+                    text = message,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (lockError != null && statusMessage == null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
+                )
+            }
+
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                Button(
+                    onClick = {
+                        when {
+                            !AppLockManager.isValidPinFormat(newPin) -> {
+                                statusMessage = "PIN must be 4–8 digits."
+                            }
+                            newPin != confirmPin -> {
+                                statusMessage = "PIN confirmation does not match."
+                            }
+                            configured -> {
+                                val ok = viewModel.changeAppLockPin(currentPin, newPin)
+                                statusMessage = if (ok) {
+                                    currentPin = ""
+                                    newPin = ""
+                                    confirmPin = ""
+                                    "PIN updated."
+                                } else null
+                            }
+                            else -> {
+                                val ok = viewModel.enableAppLock(
+                                    pin = newPin,
+                                    enableBiometric = biometricStatus == BiometricStatus.AVAILABLE
+                                )
+                                statusMessage = if (ok) {
+                                    newPin = ""
+                                    confirmPin = ""
+                                    "App Lock enabled."
+                                } else null
+                            }
+                        }
+                    },
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("applock_save_pin_btn")
+                ) {
+                    Text(if (configured) "Update PIN" else "Enable App Lock")
+                }
+
+                if (configured) {
+                    OutlinedButton(
+                        onClick = {
+                            val ok = viewModel.disableAppLock(currentPin)
+                            statusMessage = if (ok) {
+                                currentPin = ""
+                                newPin = ""
+                                confirmPin = ""
+                                "App Lock disabled."
+                            } else null
+                        },
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("applock_disable_btn")
+                    ) {
+                        Text("Disable")
+                    }
+                }
+            }
+
+            if (configured) {
+                OutlinedButton(
+                    onClick = { viewModel.lockApp() },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("applock_lock_now_btn")
+                ) {
+                    Icon(Icons.Default.Lock, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("Lock Now")
                 }
             }
         }

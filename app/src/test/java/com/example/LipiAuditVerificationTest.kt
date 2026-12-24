@@ -327,7 +327,7 @@ class LipiAuditVerificationTest {
 
         composeRule.onNodeWithTag("ime_handwriting_btn").performScrollTo().performClick()
         composeRule.waitForIdle()
-        composeRule.onNodeWithText("Draw letter or digit below").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("Basic Latin/digit stroke pad (draw below)").performScrollTo().assertIsDisplayed()
 
         composeRule.onNodeWithTag("ime_ai_toolbar_btn").performScrollTo().performClick()
         composeRule.waitForIdle()
@@ -339,6 +339,7 @@ class LipiAuditVerificationTest {
             composeRule.onAllNodesWithText("Incognito Mode — Zero history & cloud upload paused", useUnmergedTree = true)
                 .fetchSemanticsNodes().isNotEmpty()
         }
+        composeRule.waitForIdle()
         composeRule.onNodeWithText("Incognito Mode — Zero history & cloud upload paused", useUnmergedTree = true)
             .performScrollTo()
             .assertIsDisplayed()
@@ -359,7 +360,7 @@ class LipiAuditVerificationTest {
         // Sub-tab 3: Stickers & Voice
         composeRule.onNodeWithTag("ai_lab_tab_3").performClick()
         composeRule.waitForIdle()
-        composeRule.onNodeWithText("AI Sticker & Image Generation (Nano Banana 2.1)").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("AI Sticker & Image Generation").performScrollTo().assertIsDisplayed()
 
         // Sub-tab 1: Translate & 200+ -> offline Banglish transliteration
         composeRule.onNodeWithTag("ai_lab_tab_1").performClick()

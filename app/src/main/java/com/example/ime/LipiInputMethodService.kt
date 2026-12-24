@@ -13,7 +13,9 @@ import android.view.KeyEvent
 import android.view.View
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.ExtractedTextRequest
+import android.view.inputmethod.InputConnection
 import android.view.inputmethod.InputMethodSubtype
+import android.util.Log
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.runtime.collectAsState
@@ -35,27 +37,37 @@ import androidx.savedstate.setViewTreeSavedStateRegistryOwner
 import com.example.core.agent.CalculatorTool
 import com.example.core.ai.AiStreamEvent
 import com.example.core.ai.AiTaskKind
+import com.example.core.ai.EmailQuickIntent
 import com.example.core.ai.GeminiAiService
 import com.example.core.ai.PrivacyGuardConfig
 import com.example.core.ai.configureAppCheck
+import com.example.core.language.BanglishTransliterator
 import com.example.core.language.KeyboardLayoutKind
+import com.example.core.language.LanguageDetector
 import com.example.core.language.OfflineDictionaryEngine
 import com.example.core.multimodal.SpeechAndTtsManager
 import com.example.core.multimodal.VoiceCommand
+import com.example.core.multimodal.VoiceCommandDispatcherGuard
+import com.example.core.multimodal.VoicePipelineLog
 import com.example.core.multimodal.VoiceUiState
 import com.example.core.platform.InputBridge
 import com.example.core.platform.InputContextSnapshot
 import com.example.core.platform.PlatformTarget
 import com.example.core.platform.UserOperatingMode
 import com.example.core.rag.LocalSemanticSearchEngine
+import com.example.core.security.AppLockSession
+import com.example.core.security.EditorInputClassifier
 import com.example.core.security.KeystoreCryptoEngine
 import com.example.core.security.SensitiveDataDetector
 import com.example.core.universalvoice.UniversalVoiceEngine
+import com.example.core.universalvoice.UniversalVoiceScenario
 import com.example.data.local.ClipboardItemEntity
 import com.example.data.local.KeyboardPreferences
 import com.example.data.local.LipiDatabase
 import com.example.data.local.LipiPreferencesRepository
 import com.example.ui.theme.LipiAITheme
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -85,7 +97,13 @@ class LipiInputMethodService :
     override val viewModelStore: ViewModelStore get() = store
     override val savedStateRegistry: SavedStateRegistry get() = savedStateController.savedStateRegistry
 
-    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val coroutineExceptionHandler = CoroutineExceptionHandler { _, throwable ->
+        if (throwable !is CancellationException) {
+            Log.e("LipiIME", "Unhandled IME coroutine failure", throwable)
+        }
+    }
+
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate + coroutineExceptionHandler)
 
     private lateinit var database: LipiDatabase
     private lateinit var prefsRepo: LipiPreferencesRepository
@@ -97,7 +115,9 @@ class LipiInputMethodService :
     private var currentPrefs = KeyboardPreferences()
     private var clipboardManager: ClipboardManager? = null
     private var voiceTranslateJob: Job? = null
+    private val voiceCommandGuard = VoiceCommandDispatcherGuard()
     private var activeEditorInfo: EditorInfo? = null
+    private var lastSelfInputEditAtMs: Long = 0L
     private var screenOffReceiverRegistered = false
 
     private val screenOffReceiver = object : BroadcastReceiver() {
@@ -108,37 +128,50 @@ class LipiInputMethodService :
         }
     }
 
+    private var lastClipboardTextHash: Int = 0
+    private var lastClipboardSavedAtMs: Long = 0L
+
     private val clipListener = ClipboardManager.OnPrimaryClipChangedListener {
-        if (currentPrefs.incognitoMode ||
+        if (!currentPrefs.clipboardHistoryEnabled ||
+            currentPrefs.incognitoMode ||
             currentPrefs.operatingMode == UserOperatingMode.PRIVATE ||
-            (::controller.isInitialized && controller.state.value.isPasswordProtected)
+            AppLockSession.isCurrentlyLocked(currentPrefs.isAppLockConfigured()) ||
+            (::controller.isInitialized && (controller.state.value.isPasswordProtected || controller.state.value.isLearningRestrictedByHost))
         ) {
             return@OnPrimaryClipChangedListener
         }
-        val clip = clipboardManager?.primaryClip ?: return@OnPrimaryClipChangedListener
+        val clip = runCatching { clipboardManager?.primaryClip }.getOrNull() ?: return@OnPrimaryClipChangedListener
         val markedSensitive = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             clip.description?.extras?.getBoolean(ClipDescription.EXTRA_IS_SENSITIVE, false) == true
         } else false
-        if (markedSensitive) {
+        if (markedSensitive || clip.itemCount <= 0) {
             return@OnPrimaryClipChangedListener
         }
-        val text = clip.getItemAt(0)?.coerceToText(this)?.toString().orEmpty()
+        val text = runCatching { clip.getItemAt(0)?.coerceToText(this)?.toString() }.getOrNull().orEmpty()
         if (text.isNotBlank()) {
+            val nowMs = System.currentTimeMillis()
+            val textHash = text.hashCode()
+            if (textHash == lastClipboardTextHash && (nowMs - lastClipboardSavedAtMs) < 3_000L) {
+                return@OnPrimaryClipChangedListener
+            }
+            lastClipboardTextHash = textHash
+            lastClipboardSavedAtMs = nowMs
             val assessment = SensitiveDataDetector.inspect(text)
             val encrypted = runCatching { KeystoreCryptoEngine.encrypt(text) }.getOrNull()
                 ?: return@OnPrimaryClipChangedListener
             val expireHours = currentPrefs.clipboardAutoExpireHours
-            val expiresAt = if (expireHours > 0) System.currentTimeMillis() + expireHours * 3_600_000L else null
+            val expiresAt = if (expireHours > 0) nowMs + expireHours * 3_600_000L else null
             serviceScope.launch(Dispatchers.IO) {
                 database.clipboardDao().insert(
                     ClipboardItemEntity(
                         encryptedContent = encrypted,
-                        previewMasked = if (assessment.hasSensitiveData) assessment.maskedText else text.take(120),
+                        previewMasked = if (assessment.hasSensitiveData) "[Sensitive item redacted]" else text.take(120),
                         isSensitive = assessment.hasSensitiveData,
                         category = if (assessment.hasSensitiveData) "OTP/Masked" else "Text",
                         expiresAt = expiresAt
                     )
                 )
+                database.clipboardDao().trimUnpinnedToLimit(100)
             }
         }
     }
@@ -165,6 +198,26 @@ class LipiInputMethodService :
                     word = word,
                     languageCode = currentPrefs.activeLayout.shortCode
                 )
+            },
+            onLayoutChanged = { newLayout ->
+                voiceTranslateJob?.cancel()
+                voiceTranslateJob = null
+                val uvCur = universalVoiceEngine.state.value
+                if (uvCur.isMicActive || uvCur.isTranslatingChunk || uvCur.isAutoLoopActive) {
+                    universalVoiceEngine.pauseSession()
+                }
+                if (speechTts.isListening()) {
+                    speechTts.cancelListening()
+                    speechTts.resetVoiceState()
+                }
+                if (speechTts.isTtsSpeaking.value) {
+                    speechTts.stopSpeaking()
+                }
+                currentPrefs = currentPrefs.withLayoutSwitched(newLayout)
+                universalVoiceEngine.syncPreferences(currentPrefs)
+                serviceScope.launch {
+                    prefsRepo.update { it.withLayoutSwitched(newLayout) }
+                }
             }
         )
 
@@ -180,18 +233,22 @@ class LipiInputMethodService :
 
         serviceScope.launch {
             speechTts.voiceState.collect { voiceState ->
+                var handledAsAutoRetry = false
                 if (voiceState is VoiceUiState.Error &&
                     (universalVoiceEngine.state.value.isMicActive || universalVoiceEngine.state.value.isAutoLoopActive)
                 ) {
+                    val wasAutoLoop = universalVoiceEngine.state.value.isAutoLoopActive
                     universalVoiceEngine.onRecognitionTransientError(
                         errorCode = speechTts.lastErrorCode,
                         message = voiceState.message
                     )
+                    handledAsAutoRetry = wasAutoLoop && universalVoiceEngine.state.value.isAutoLoopActive
                 }
                 when (voiceState) {
                     is VoiceUiState.FinalResult -> {
                         val uvSnap = universalVoiceEngine.state.value
-                        if (uvSnap.isMicActive && voiceState.detectedCommand !is VoiceCommand.StopListening) {
+                        val cmdOverridesUv = com.example.core.multimodal.VoiceCommandParser.shouldCommandOverrideUniversalVoice(voiceState.detectedCommand)
+                        if (uvSnap.isSessionActive && uvSnap.isMicActive && !cmdOverridesUv) {
                             universalVoiceEngine.translateUtterance(
                                 rawText = voiceState.text,
                                 speakResult = true,
@@ -205,22 +262,21 @@ class LipiInputMethodService :
                             speechTts.resetVoiceState()
                             return@collect
                         }
-                        when (val cmd = voiceState.detectedCommand) {
+                        val detectedCmd = voiceState.detectedCommand
+                        if (detectedCmd != null) {
+                            VoicePipelineLog.record("INTENT", "cmd=${detectedCmd::class.simpleName}")
+                            if (!voiceCommandGuard.shouldExecute(detectedCmd)) {
+                                speechTts.resetVoiceState()
+                                return@collect
+                            }
+                            // Cancel any stale in-flight voice AI/translate job when a new command arrives
+                            voiceTranslateJob?.cancel()
+                            voiceTranslateJob = null
+                            VoicePipelineLog.record("ACTION", "dispatch=${detectedCmd::class.simpleName}")
+                        }
+                        when (val cmd = detectedCmd) {
                             is VoiceCommand.ClearText -> {
-                                controller.dismissAiPreview()
-                                val ic = currentInputConnection
-                                ic?.finishComposingText()
-                                val selectedAll = ic?.performContextMenuAction(android.R.id.selectAll) == true
-                                if (selectedAll) {
-                                    ic.commitText("", 1)
-                                } else {
-                                    val beforeLen = ic?.getTextBeforeCursor(2000, 0)?.length ?: 0
-                                    val afterLen = ic?.getTextAfterCursor(2000, 0)?.length ?: 0
-                                    if (beforeLen > 0 || afterLen > 0) {
-                                        ic?.deleteSurroundingText(beforeLen, afterLen)
-                                    }
-                                }
-                                controller.showInlineStatus("Cleared input field.")
+                                controller.requestClearAllConfirmation()
                             }
                             is VoiceCommand.SelectAll -> {
                                 controller.onSelectAll()
@@ -233,11 +289,10 @@ class LipiInputMethodService :
                                 if (controller.state.value.isPasswordProtected) {
                                     controller.showInlineStatus("Copy blocked in password fields.")
                                 } else {
-                                    val ic = currentInputConnection
-                                    val selected = ic?.getSelectedText(0)?.toString().orEmpty()
+                                    val selected = safeIcCall { it.getSelectedText(0)?.toString() }.orEmpty()
                                     val toCopy = selected.ifBlank {
-                                        (ic?.getTextBeforeCursor(500, 0)?.toString().orEmpty() +
-                                            ic?.getTextAfterCursor(500, 0)?.toString().orEmpty()).trim()
+                                        (safeIcCall { it.getTextBeforeCursor(500, 0)?.toString() }.orEmpty() +
+                                            safeIcCall { it.getTextAfterCursor(500, 0)?.toString() }.orEmpty()).trim()
                                     }
                                     if (toCopy.isBlank()) {
                                         controller.showInlineStatus("No text to copy.")
@@ -249,7 +304,7 @@ class LipiInputMethodService :
                                                 putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
                                             }
                                         }
-                                        clipboardManager?.setPrimaryClip(clip)
+                                        runCatching { clipboardManager?.setPrimaryClip(clip) }
                                         controller.showInlineStatus(if (sensitive) "Copied (masked in vault)." else "Copied text.")
                                     }
                                 }
@@ -258,28 +313,32 @@ class LipiInputMethodService :
                                 if (controller.state.value.isPasswordProtected) {
                                     controller.showInlineStatus("Cut blocked in password fields.")
                                 } else {
-                                    val ic = currentInputConnection
-                                    ic?.finishComposingText()
-                                    val ok = ic?.performContextMenuAction(android.R.id.cut) == true
+                                    safeIcCall { it.finishComposingText() }
+                                    val ok = safeIcCall { it.performContextMenuAction(android.R.id.cut) } == true
                                     controller.showInlineStatus(if (ok) "Cut text." else "Select text first to cut.")
                                 }
                             }
                             is VoiceCommand.PasteText -> {
-                                val pasted = clipboardManager?.primaryClip?.getItemAt(0)
-                                    ?.coerceToText(this@LipiInputMethodService)?.toString().orEmpty()
-                                if (pasted.isBlank()) {
-                                    controller.showInlineStatus("Clipboard is empty.")
+                                if (controller.state.value.isPasswordProtected ||
+                                    AppLockSession.isCurrentlyLocked(currentPrefs.isAppLockConfigured())
+                                ) {
+                                    controller.showInlineStatus("Voice paste blocked for security.")
                                 } else {
-                                    controller.commitTextDirect(pasted)
-                                    controller.showInlineStatus("Pasted from clipboard.")
+                                    val pasted = safeReadPrimaryClipText().orEmpty()
+                                    if (pasted.isBlank()) {
+                                        controller.showInlineStatus("Clipboard is empty.")
+                                    } else {
+                                        controller.commitTextDirect(pasted)
+                                        controller.showInlineStatus("Pasted from clipboard.")
+                                    }
                                 }
                             }
                             is VoiceCommand.UndoAction -> {
-                                val ok = currentInputConnection?.performContextMenuAction(android.R.id.undo) == true
+                                val ok = safeIcCall { it.performContextMenuAction(android.R.id.undo) } == true
                                 controller.showInlineStatus(if (ok) "Undid last edit." else "Undo unavailable in this field.")
                             }
                             is VoiceCommand.RedoAction -> {
-                                val ok = currentInputConnection?.performContextMenuAction(android.R.id.redo) == true
+                                val ok = safeIcCall { it.performContextMenuAction(android.R.id.redo) } == true
                                 controller.showInlineStatus(if (ok) "Redid edit." else "Redo unavailable in this field.")
                             }
                             is VoiceCommand.InsertSpace -> {
@@ -307,6 +366,8 @@ class LipiInputMethodService :
                             is VoiceCommand.SwitchHindi -> switchLayoutFromVoice(KeyboardLayoutKind.HINDI_DEVANAGARI, "Switched to Hindi Devanagari.")
                             is VoiceCommand.SwitchArabic -> switchLayoutFromVoice(KeyboardLayoutKind.ARABIC_STANDARD, "Switched to Arabic.")
                             is VoiceCommand.EnableIncognito -> {
+                                currentPrefs = currentPrefs.copy(incognitoMode = true)
+                                universalVoiceEngine.syncPreferences(currentPrefs)
                                 serviceScope.launch { prefsRepo.update { it.copy(incognitoMode = true) } }
                                 controller.showInlineStatus("Incognito mode enabled.")
                             }
@@ -319,8 +380,12 @@ class LipiInputMethodService :
                                 controller.showInlineStatus("Opened Calculator.")
                             }
                             is VoiceCommand.OpenClipboard -> {
-                                controller.setSubPanel(KeyboardSubPanel.CLIPBOARD)
-                                controller.showInlineStatus("Opened Clipboard Vault.")
+                                if (AppLockSession.isCurrentlyLocked(currentPrefs.isAppLockConfigured())) {
+                                    controller.showInlineStatus("Unlock Sayan Keyboard to open Clipboard Vault.")
+                                } else {
+                                    controller.setSubPanel(KeyboardSubPanel.CLIPBOARD)
+                                    controller.showInlineStatus("Opened Clipboard Vault.")
+                                }
                             }
                             is VoiceCommand.OpenEmoji -> {
                                 controller.setSubPanel(KeyboardSubPanel.EMOJI_STICKERS)
@@ -330,25 +395,122 @@ class LipiInputMethodService :
                                 controller.setSubPanel(KeyboardSubPanel.TOOLS)
                                 controller.showInlineStatus("Opened Pro Tools.")
                             }
+                            is VoiceCommand.OpenMovieMode -> {
+                                if (!currentPrefs.universalVoiceEnabled) {
+                                    controller.showInlineStatus("Universal Voice is turned OFF in Settings.")
+                                } else {
+                                    val uvCur = universalVoiceEngine.state.value
+                                    if (uvCur.isMicActive || uvCur.isTranslatingChunk) {
+                                        universalVoiceEngine.pauseSession()
+                                    }
+                                    val pkg = controller.state.value.hostPackageName
+                                    universalVoiceEngine.selectScenario(
+                                        scenario = UniversalVoiceScenario.MOVIE_VIDEO,
+                                        hostPackageName = pkg,
+                                        isPasswordProtected = controller.state.value.isPasswordProtected,
+                                        hasMicPermission = true
+                                    )
+                                    controller.setSubPanel(KeyboardSubPanel.UNIVERSAL_VOICE)
+                                    controller.showInlineStatus("Opened Movie / Video translate mode.")
+                                }
+                            }
+                            is VoiceCommand.OpenMeetingMode -> {
+                                if (!currentPrefs.universalVoiceEnabled) {
+                                    controller.showInlineStatus("Universal Voice is turned OFF in Settings.")
+                                } else {
+                                    val uvCur = universalVoiceEngine.state.value
+                                    if (uvCur.isMicActive || uvCur.isTranslatingChunk) {
+                                        universalVoiceEngine.pauseSession()
+                                    }
+                                    val pkg = controller.state.value.hostPackageName
+                                    universalVoiceEngine.selectScenario(
+                                        scenario = UniversalVoiceScenario.MEETING,
+                                        hostPackageName = pkg,
+                                        isPasswordProtected = controller.state.value.isPasswordProtected,
+                                        hasMicPermission = true
+                                    )
+                                    controller.setSubPanel(KeyboardSubPanel.UNIVERSAL_VOICE)
+                                    controller.showInlineStatus("Opened Meeting mode.")
+                                }
+                            }
+                            is VoiceCommand.SmartReply -> {
+                                if (!currentPrefs.smartReplyEnabled) {
+                                    controller.showInlineStatus("Smart Reply is turned OFF in Settings.")
+                                } else if (controller.state.value.isPasswordProtected) {
+                                    controller.showInlineStatus("Blocked: Smart Reply is disabled in password fields.")
+                                } else {
+                                    controller.setSubPanel(KeyboardSubPanel.AI_COPILOT)
+                                    controller.generateSmartReplies()
+                                    controller.showInlineStatus("Generating Smart Replies...")
+                                }
+                            }
+                            is VoiceCommand.WriteEmailReply -> {
+                                if (!currentPrefs.smartReplyEnabled) {
+                                    controller.showInlineStatus("Smart Reply is turned OFF in Settings.")
+                                } else if (controller.state.value.isPasswordProtected) {
+                                    controller.showInlineStatus("Blocked: Email Reply is disabled in password fields.")
+                                } else {
+                                    controller.setSmartReplyEmailMode(true)
+                                    controller.setSubPanel(KeyboardSubPanel.AI_COPILOT)
+                                    controller.generateSmartReplies(emailIntent = EmailQuickIntent.REPLY_PROFESSIONALLY)
+                                    controller.showInlineStatus("Drafting professional email reply...")
+                                }
+                            }
+                            is VoiceCommand.SetPreferredLanguage -> {
+                                val uvCur = universalVoiceEngine.state.value
+                                if (uvCur.isMicActive || uvCur.isTranslatingChunk) {
+                                    universalVoiceEngine.pauseSession()
+                                }
+                                if (speechTts.isListening()) {
+                                    speechTts.cancelListening()
+                                    speechTts.resetVoiceState()
+                                }
+                                if (speechTts.isTtsSpeaking.value) {
+                                    speechTts.stopSpeaking()
+                                }
+                                currentPrefs = currentPrefs.withPreferredLanguage(cmd.languageCode)
+                                controller.setLayout(currentPrefs.activeLayout, notifyHost = false)
+                                universalVoiceEngine.syncPreferences(currentPrefs)
+                                serviceScope.launch {
+                                    prefsRepo.update { it.withPreferredLanguage(cmd.languageCode) }
+                                }
+                                val label = currentPrefs.preferredLanguageLabel(currentPrefs.activeLayout)
+                                controller.showInlineStatus("Preferred language set to $label.")
+                            }
+                            is VoiceCommand.StopSpeaking -> {
+                                speechTts.stopSpeaking()
+                                controller.showInlineStatus("Speech output stopped.")
+                            }
                             is VoiceCommand.StopListening -> {
                                 speechTts.stopListening()
+                                speechTts.stopSpeaking()
                                 universalVoiceEngine.stopSession(generateSummaryIfMeeting = false)
                                 controller.showInlineStatus("Voice listening stopped.")
                             }
                             is VoiceCommand.VoiceSearch -> {
-                                serviceScope.launch(Dispatchers.IO) {
-                                    val notes = database.knowledgeNoteDao().getAllSnapshot()
-                                    val hits = LocalSemanticSearchEngine.searchNotes(cmd.query, notes, topK = 2)
-                                    val msg = if (hits.isEmpty()) "No vault notes matched '${cmd.query}'."
-                                    else hits.joinToString("\n") { "• ${it.title}: ${it.snippet}" }
-                                    withContext(Dispatchers.Main) {
-                                        controller.showInlineStatus(msg)
+                                if (AppLockSession.isCurrentlyLocked(currentPrefs.isAppLockConfigured())) {
+                                    controller.showInlineStatus("Unlock Sayan Keyboard to search Vault notes.")
+                                } else {
+                                    val capturedEpoch = controller.currentHostAttachEpoch()
+                                    serviceScope.launch(Dispatchers.IO) {
+                                        val notes = database.knowledgeNoteDao().getAllSnapshot()
+                                        val hits = LocalSemanticSearchEngine.searchNotes(cmd.query, notes, topK = 2)
+                                        val msg = if (hits.isEmpty()) "No vault notes matched '${cmd.query}'."
+                                        else hits.joinToString("\n") { "• ${it.title}: ${it.snippet}" }
+                                        withContext(Dispatchers.Main) {
+                                            if (controller.currentHostAttachEpoch() == capturedEpoch &&
+                                                !AppLockSession.isCurrentlyLocked(currentPrefs.isAppLockConfigured()) &&
+                                                !controller.state.value.isPasswordProtected
+                                            ) {
+                                                controller.showInlineStatus(msg)
+                                            }
+                                        }
                                     }
                                 }
                             }
                             is VoiceCommand.VoiceRewrite -> {
                                 val effectivePayload = cmd.payload.ifBlank {
-                                    currentInputConnection?.getTextBeforeCursor(500, 0)?.toString().orEmpty().trim()
+                                    safeIcCall { it.getTextBeforeCursor(500, 0)?.toString() }.orEmpty().trim()
                                 }
                                 if (effectivePayload.isBlank()) {
                                     controller.showInlineStatus("Type or dictate text first to rewrite.")
@@ -363,39 +525,69 @@ class LipiInputMethodService :
                                 }
                             }
                             is VoiceCommand.TranslateText -> {
-                                val effectivePayload = cmd.payload.ifBlank {
-                                    currentInputConnection?.getTextBeforeCursor(500, 0)?.toString().orEmpty().trim()
-                                }
-                                if (effectivePayload.isBlank()) {
-                                    controller.showInlineStatus("Type or dictate text first to translate.")
+                                if (!currentPrefs.translationEnabled) {
+                                    controller.showInlineStatus("Translation is turned OFF in Settings.")
                                 } else {
-                                    runVoiceGeminiTask(
-                                        action = "IME Voice Translate",
-                                        taskKind = AiTaskKind.TRANSLATION,
-                                        prompt = "Translate accurately to ${cmd.targetLanguage}. Return only translation:\n$effectivePayload",
-                                        payload = effectivePayload,
-                                        statusHeader = "Translating to ${cmd.targetLanguage}..."
-                                    )
+                                    val effectivePayload = cmd.payload.ifBlank {
+                                        safeIcCall { it.getTextBeforeCursor(500, 0)?.toString() }.orEmpty().trim()
+                                    }
+                                    if (effectivePayload.isBlank()) {
+                                        controller.showInlineStatus("Type or dictate text first to translate.")
+                                    } else {
+                                        val detected = LanguageDetector.detect(effectivePayload)
+                                        val isBnToBanglish = cmd.targetLanguage.equals("Banglish", ignoreCase = true) &&
+                                            detected.languageCode.startsWith("bn") && !detected.languageCode.equals("bn-Latn", ignoreCase = true)
+                                        val isBanglishToBn = cmd.targetLanguage.equals("Bangla", ignoreCase = true) &&
+                                            detected.languageCode.equals("bn-Latn", ignoreCase = true)
+                                        if (isBnToBanglish || isBanglishToBn) {
+                                            val offlineResult = if (isBnToBanglish) {
+                                                BanglishTransliterator.toBanglish(effectivePayload)
+                                            } else {
+                                                BanglishTransliterator.transliterateSentence(effectivePayload)
+                                            }
+                                            val capturedEpoch = controller.beginVoiceAiPreview("Translating (offline) to ${cmd.targetLanguage}...", effectivePayload)
+                                            controller.showInlineAiResult(offlineResult, capturedEpoch, canApply = offlineResult.isNotBlank())
+                                        } else {
+                                            runVoiceGeminiTask(
+                                                action = "IME Voice Translate",
+                                                taskKind = AiTaskKind.TRANSLATION,
+                                                prompt = "Translate accurately to ${cmd.targetLanguage}. Return only translation:\n$effectivePayload",
+                                                payload = effectivePayload,
+                                                statusHeader = "Translating to ${cmd.targetLanguage}..."
+                                            )
+                                        }
+                                    }
                                 }
                             }
                             null -> {
-                                controller.dismissAiPreview()
-                                val textToInsert = if (voiceState.text.endsWith("\n")) voiceState.text else voiceState.text + " "
-                                controller.commitTextDirect(textToInsert)
+                                handleDictationFinalResult(voiceState)
                             }
                         }
-                        if (voiceState.detectedCommand !is VoiceCommand.StopListening) {
+                        if (voiceState.detectedCommand !is VoiceCommand.StopListening &&
+                            voiceState.detectedCommand !is VoiceCommand.StopSpeaking &&
+                            voiceState.detectedCommand !is VoiceCommand.StartVoice
+                        ) {
                             speechTts.resetVoiceState()
                         }
                     }
+                    is VoiceUiState.Starting -> {
+                        val langBadge = currentPrefs.resolveVoiceLocaleShortLabel(controller.state.value.activeLayout)
+                        controller.showInlineStatus("Starting mic ($langBadge)...")
+                    }
+                    is VoiceUiState.Listening -> {
+                        val langBadge = currentPrefs.resolveVoiceLocaleShortLabel(controller.state.value.activeLayout)
+                        controller.showInlineStatus("Listening ($langBadge)...")
+                    }
                     is VoiceUiState.Processing -> {
-                        controller.showInlineStatus("Processing speech...")
+                        controller.showInlineStatus("Processing...")
                     }
                     is VoiceUiState.PartialResult -> {
-                        controller.showInlineStatus("Hearing: ${voiceState.text}")
+                        controller.showInlineStatus("Listening... ${voiceState.text}")
                     }
                     is VoiceUiState.Error -> {
-                        controller.showInlineStatus("Voice: ${voiceState.message}")
+                        if (!handledAsAutoRetry) {
+                            controller.showInlineStatus("Voice: ${voiceState.message}")
+                        }
                     }
                     else -> {}
                 }
@@ -403,7 +595,7 @@ class LipiInputMethodService :
         }
 
         clipboardManager = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-        clipboardManager?.addPrimaryClipChangedListener(clipListener)
+        runCatching { clipboardManager?.addPrimaryClipChangedListener(clipListener) }
         runCatching {
             val filter = IntentFilter(Intent.ACTION_SCREEN_OFF)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -416,25 +608,186 @@ class LipiInputMethodService :
         }
     }
 
-    private fun speechLocaleForLayout(layout: KeyboardLayoutKind): String = when (layout) {
-        KeyboardLayoutKind.BANGLA_PHONETIC,
-        KeyboardLayoutKind.BANGLA_FIXED,
-        KeyboardLayoutKind.BANGLA_PROVAT,
-        KeyboardLayoutKind.BANGLA_NATIONAL,
-        KeyboardLayoutKind.BANGLA_CUSTOM -> "bn-BD"
-        KeyboardLayoutKind.HINDI_DEVANAGARI -> "hi-IN"
-        KeyboardLayoutKind.ARABIC_STANDARD -> "ar-SA"
-        KeyboardLayoutKind.BANGLISH_HYBRID,
-        KeyboardLayoutKind.ENGLISH_QWERTY -> "en-US"
+    private fun startVoiceForActiveLayout() {
+        if (!currentPrefs.voiceEnabled) {
+            controller.showInlineStatus("Voice input is turned OFF in Settings.")
+            return
+        }
+        val granted = androidx.core.content.ContextCompat.checkSelfPermission(
+            this,
+            android.Manifest.permission.RECORD_AUDIO
+        ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+        if (!granted) {
+            controller.showInlineStatus("Microphone permission required — opening Sayan Keyboard to grant Mic access.")
+            openPermissionHostApp()
+            return
+        }
+        val tag = currentPrefs.resolveVoiceLocale(controller.state.value.activeLayout)
+        speechTts.startListening(
+            languageTag = tag,
+            silenceTimeoutMs = currentPrefs.voiceSilenceTimeoutSec * 1000L,
+            autoStopEnabled = currentPrefs.voiceAutoStopEnabled
+        )
     }
 
-    private fun startVoiceForActiveLayout() {
-        speechTts.startListening(speechLocaleForLayout(controller.state.value.activeLayout))
+    private fun openPermissionHostApp() {
+        runCatching {
+            val intent = Intent(this, com.example.MainActivity::class.java).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            }
+            startActivity(intent)
+        }
+    }
+
+    private fun resolveAuthorizedSmartReplyText(): String? {
+        if (controller.state.value.isPasswordProtected) return null
+        if (AppLockSession.isCurrentlyLocked(currentPrefs.isAppLockConfigured())) {
+            controller.showInlineStatus("Unlock Sayan Keyboard to use Smart Reply.")
+            return null
+        }
+        val isPrivate = currentPrefs.incognitoMode || currentPrefs.operatingMode == UserOperatingMode.PRIVATE
+        val selected = safeIcCall { it.getSelectedText(0)?.toString() }?.trim()
+        if (!selected.isNullOrEmpty()) {
+            return when (
+                val selectedCheck = SensitiveDataDetector.evaluateSmartReplyClipboard(
+                    rawText = selected,
+                    isPasswordField = controller.state.value.isPasswordProtected,
+                    isIncognitoOrPrivate = isPrivate,
+                    isMarkedSensitiveByOs = false,
+                    autoBlockSensitiveData = currentPrefs.autoBlockSensitiveData
+                )
+            ) {
+                is com.example.core.security.ClipboardPrivacyDecision.Allowed -> selectedCheck.text
+                is com.example.core.security.ClipboardPrivacyDecision.Blocked -> {
+                    controller.showInlineStatus(selectedCheck.reason)
+                    null
+                }
+                is com.example.core.security.ClipboardPrivacyDecision.Empty -> null
+            }
+        }
+        val shared = currentPrefs.pendingSharedSmartReplyText.trim()
+        val sharedAgeMs = System.currentTimeMillis() - currentPrefs.pendingSharedSmartReplyAtMs
+        if (shared.isNotEmpty() && currentPrefs.pendingSharedSmartReplyAtMs > 0L && sharedAgeMs in 0L..300_000L) {
+            val sharedCheck = SensitiveDataDetector.evaluateSmartReplyClipboard(
+                rawText = shared,
+                isPasswordField = controller.state.value.isPasswordProtected,
+                isIncognitoOrPrivate = isPrivate,
+                isMarkedSensitiveByOs = false,
+                autoBlockSensitiveData = currentPrefs.autoBlockSensitiveData
+            )
+            serviceScope.launch { prefsRepo.consumePendingSharedSmartReplyText() }
+            if (sharedCheck is com.example.core.security.ClipboardPrivacyDecision.Allowed) {
+                return sharedCheck.text
+            }
+            if (sharedCheck is com.example.core.security.ClipboardPrivacyDecision.Blocked) {
+                controller.showInlineStatus(sharedCheck.reason)
+            }
+            return null
+        }
+        val clip = runCatching { clipboardManager?.primaryClip }.getOrNull() ?: return null
+        val markedSensitive = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            clip.description?.extras?.getBoolean(ClipDescription.EXTRA_IS_SENSITIVE, false) == true
+        } else false
+        val clipText = if (clip.itemCount > 0) {
+            runCatching { clip.getItemAt(0)?.coerceToText(this@LipiInputMethodService)?.toString() }.getOrNull()
+        } else null
+        return when (
+            val decision = SensitiveDataDetector.evaluateSmartReplyClipboard(
+                rawText = clipText,
+                isPasswordField = controller.state.value.isPasswordProtected,
+                isIncognitoOrPrivate = currentPrefs.incognitoMode || currentPrefs.operatingMode == UserOperatingMode.PRIVATE,
+                isMarkedSensitiveByOs = markedSensitive,
+                autoBlockSensitiveData = currentPrefs.autoBlockSensitiveData
+            )
+        ) {
+            is com.example.core.security.ClipboardPrivacyDecision.Allowed -> decision.text
+            is com.example.core.security.ClipboardPrivacyDecision.Blocked -> {
+                controller.showInlineStatus(decision.reason)
+                null
+            }
+            is com.example.core.security.ClipboardPrivacyDecision.Empty -> null
+        }
+    }
+
+    private fun handleDictationFinalResult(voiceState: VoiceUiState.FinalResult) {
+        val activeLayout = controller.state.value.activeLayout
+        val preferBanglish = activeLayout == KeyboardLayoutKind.BANGLISH_HYBRID
+        val candidates = voiceState.rawCandidates.ifEmpty { listOf(voiceState.text) }
+        val localCleaned = com.example.core.multimodal.VoiceCommandParser.cleanImperfectDictation(
+            raw = voiceState.text,
+            preferBanglish = preferBanglish
+        ).ifBlank { voiceState.text }
+        val isPassword = controller.state.value.isPasswordProtected
+        val guard = PrivacyGuardConfig(
+            allowCloudAi = currentPrefs.isCloudAiPermitted(),
+            incognitoMode = currentPrefs.incognitoMode || isPassword,
+            autoBlockSensitiveData = currentPrefs.autoBlockSensitiveData
+        )
+        val shouldRefine = !isPassword &&
+            guard.allowCloudAi &&
+            !guard.incognitoMode &&
+            geminiService.isNetworkOnline() &&
+            com.example.core.multimodal.VoiceCommandParser.shouldRefineWithAi(candidates, voiceState.text, preferBanglish)
+
+        if (!shouldRefine) {
+            controller.dismissAiPreview()
+            val textToInsert = if (localCleaned.endsWith("\n")) localCleaned else "$localCleaned "
+            controller.commitTextDirect(textToInsert)
+            return
+        }
+
+        val (targetLangLabel, scriptRule) = when (activeLayout) {
+            KeyboardLayoutKind.BANGLISH_HYBRID -> "Banglish" to "Write natural Romanized Bengali (Banglish) in Latin letters, keeping English loanwords in English"
+            KeyboardLayoutKind.BANGLA_PHONETIC,
+            KeyboardLayoutKind.BANGLA_FIXED,
+            KeyboardLayoutKind.BANGLA_PROVAT,
+            KeyboardLayoutKind.BANGLA_NATIONAL,
+            KeyboardLayoutKind.BANGLA_CUSTOM -> "Bangla" to "Write natural Bangla script (বাংলা), keeping English technical terms/names accurate"
+            KeyboardLayoutKind.HINDI_DEVANAGARI -> "Hindi" to "Write natural Hindi Devanagari script (हिन्दी)"
+            KeyboardLayoutKind.ARABIC_STANDARD -> "Arabic" to "Write natural Arabic script (العربية)"
+            KeyboardLayoutKind.ENGLISH_QWERTY -> "English" to "Write natural English"
+        }
+        val capturedEpoch = controller.currentHostAttachEpoch()
+        val recentBefore = safeIcCall { it.getTextBeforeCursor(120, 0)?.toString() }.orEmpty()
+        controller.showInlineStatus("Refining speech ($targetLangLabel)...")
+        voiceTranslateJob?.cancel()
+        voiceTranslateJob = serviceScope.launch {
+            val refined = geminiService.refineDictationTranscript(
+                candidates = candidates,
+                targetLanguageLabel = targetLangLabel,
+                targetScriptRule = scriptRule,
+                recentContextBeforeCursor = recentBefore,
+                guard = guard
+            )
+            if (controller.currentHostAttachEpoch() != capturedEpoch ||
+                controller.state.value.isPasswordProtected ||
+                currentPrefs.incognitoMode
+            ) return@launch
+            controller.dismissAiPreview()
+            val finalOutput = refined?.takeIf { it.isNotBlank() } ?: localCleaned
+            val textToInsert = if (finalOutput.endsWith("\n")) finalOutput else "$finalOutput "
+            controller.commitTextDirect(textToInsert)
+        }
     }
 
     private fun switchLayoutFromVoice(kind: KeyboardLayoutKind, notice: String) {
-        controller.setLayout(kind)
-        serviceScope.launch { prefsRepo.update { it.copy(activeLayout = kind) } }
+        voiceTranslateJob?.cancel()
+        voiceTranslateJob = null
+        val uvCur = universalVoiceEngine.state.value
+        if (uvCur.isMicActive || uvCur.isTranslatingChunk) {
+            universalVoiceEngine.pauseSession()
+        }
+        if (speechTts.isListening()) {
+            speechTts.cancelListening()
+            speechTts.resetVoiceState()
+        }
+        if (speechTts.isTtsSpeaking.value) {
+            speechTts.stopSpeaking()
+        }
+        currentPrefs = currentPrefs.withLayoutSwitched(kind)
+        controller.setLayout(kind, notifyHost = false)
+        universalVoiceEngine.syncPreferences(currentPrefs)
+        serviceScope.launch { prefsRepo.update { it.withLayoutSwitched(kind) } }
         controller.showInlineStatus(notice)
     }
 
@@ -470,8 +823,12 @@ class LipiInputMethodService :
     override fun onStartInput(attribute: EditorInfo?, restarting: Boolean) {
         super.onStartInput(attribute, restarting)
         activeEditorInfo = attribute
-        if (!restarting && ::controller.isInitialized) {
-            controller.dismissAiPreview()
+        if (::controller.isInitialized) {
+            if (!restarting) {
+                controller.dismissAiPreview()
+            } else {
+                controller.refreshHostContextSnapshot()
+            }
         }
     }
 
@@ -492,8 +849,39 @@ class LipiInputMethodService :
             langTag.startsWith("ar") -> KeyboardLayoutKind.ARABIC_STANDARD
             else -> KeyboardLayoutKind.ENGLISH_QWERTY
         }
-        controller.setLayout(mapped)
-        serviceScope.launch { prefsRepo.update { it.copy(activeLayout = mapped) } }
+        voiceTranslateJob?.cancel()
+        voiceTranslateJob = null
+        val uvCur = universalVoiceEngine.state.value
+        if (uvCur.isMicActive || uvCur.isTranslatingChunk || uvCur.isAutoLoopActive) {
+            universalVoiceEngine.pauseSession()
+        }
+        if (speechTts.isListening()) {
+            speechTts.cancelListening()
+            speechTts.resetVoiceState()
+        }
+        if (speechTts.isTtsSpeaking.value) {
+            speechTts.stopSpeaking()
+        }
+        currentPrefs = currentPrefs.withLayoutSwitched(mapped)
+        controller.setLayout(mapped, notifyHost = false)
+        universalVoiceEngine.syncPreferences(currentPrefs)
+        serviceScope.launch { prefsRepo.update { it.withLayoutSwitched(mapped) } }
+    }
+
+    private inline fun <T> safeIcCall(block: (InputConnection) -> T): T? {
+        val ic = currentInputConnection ?: return null
+        return try {
+            block(ic)
+        } catch (e: RuntimeException) {
+            Log.w("LipiIME", "InputConnection IPC failed safely: ${e.javaClass.simpleName}")
+            null
+        }
+    }
+
+    private fun safeReadPrimaryClipText(): String? {
+        val clip = runCatching { clipboardManager?.primaryClip }.getOrNull() ?: return null
+        if (clip.itemCount <= 0) return null
+        return runCatching { clip.getItemAt(0)?.coerceToText(this)?.toString() }.getOrNull()
     }
 
     private fun bindViewTreeOwners(target: View?) {
@@ -512,31 +900,36 @@ class LipiInputMethodService :
             setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
             setContent {
                 val uiState by controller.state.collectAsState()
-                val prefs by prefsRepo.preferences.collectAsState(initial = KeyboardPreferences())
+                val prefs by prefsRepo.preferences.collectAsState(initial = currentPrefs)
                 val clips by database.clipboardDao().observeAll().collectAsState(initial = emptyList())
                 val uvState by universalVoiceEngine.state.collectAsState()
                 val voiceState by speechTts.voiceState.collectAsState()
+                val micActive by speechTts.isMicActive.collectAsState()
                 val ttsSpeaking by speechTts.isTtsSpeaking.collectAsState()
-                val isListening = voiceState is VoiceUiState.Listening ||
-                    voiceState is VoiceUiState.PartialResult ||
-                    voiceState is VoiceUiState.Processing
+                val isListening = micActive && !ttsSpeaking
+                val statusText = com.example.core.multimodal.voiceStatusLabel(voiceState, ttsSpeaking)
                 val darkTheme = when (prefs.darkModeOverride) {
                     "DARK" -> true
                     "LIGHT" -> false
                     else -> isSystemInDarkTheme()
                 }
 
+                val isAppLocked = AppLockSession.isCurrentlyLocked(prefs.isAppLockConfigured())
+                val appUnlocked by AppLockSession.unlocked.collectAsState()
+                val effectiveClips = if (prefs.isAppLockConfigured() && !appUnlocked) emptyList() else clips
                 LipiAITheme(darkTheme = darkTheme, dynamicColor = prefs.dynamicColorEnabled) {
                     LipiKeyboardPanel(
                         uiState = uiState,
                         preferences = prefs,
-                        clipboardItems = clips,
+                        clipboardItems = effectiveClips,
                         controller = controller,
                         isVoiceListening = isListening,
                         isTtsSpeaking = ttsSpeaking,
+                        voiceStatusText = statusText,
                         universalVoiceState = uvState,
                         modifier = Modifier.navigationBarsPadding(),
                         universalVoiceEngine = universalVoiceEngine,
+                        isVaultLocked = isAppLocked && !appUnlocked,
                         onRequestUvMicStart = { insertIntoField ->
                             val granted = androidx.core.content.ContextCompat.checkSelfPermission(
                                 this@LipiInputMethodService,
@@ -554,15 +947,20 @@ class LipiInputMethodService :
                                 controller.showInlineStatus("Grant Microphone permission in Sayan Keyboard app to use Universal Voice.")
                                 universalVoiceEngine.stopSession(
                                     generateSummaryIfMeeting = false,
-                                    errorReason = "Microphone permission required. Open Sayan Keyboard to grant Mic access."
+                                    errorReason = "Microphone permission required. Opening Sayan Keyboard..."
                                 )
+                                openPermissionHostApp()
                             }
                         },
                         onUpdatePrefs = { transform -> serviceScope.launch { prefsRepo.update(transform) } },
+                        onPasteForSmartReply = {
+                            resolveAuthorizedSmartReplyText()
+                        },
                         onVoiceTap = {
-                            if (speechTts.isListening()) {
+                            val uvCur = universalVoiceEngine.state.value
+                            if (speechTts.isListening() || uvCur.isMicActive || uvCur.isAutoLoopActive || uvCur.isTranslatingChunk) {
                                 speechTts.stopListening()
-                                if (universalVoiceEngine.state.value.isMicActive || universalVoiceEngine.state.value.isAutoLoopActive) {
+                                if (uvCur.isMicActive || uvCur.isAutoLoopActive || uvCur.isTranslatingChunk) {
                                     universalVoiceEngine.stopSession(generateSummaryIfMeeting = false)
                                 }
                             } else {
@@ -570,21 +968,32 @@ class LipiInputMethodService :
                             }
                         },
                         onSpeakDraftTap = {
-                            if (speechTts.isTtsSpeaking.value) {
+                            if (!currentPrefs.ttsEnabled) {
+                                controller.showInlineStatus("Text-to-Speech is turned OFF in Settings.")
+                            } else if (speechTts.isTtsSpeaking.value) {
                                 speechTts.stopSpeaking()
                                 controller.showInlineStatus("Speech stopped.")
                             } else if (controller.state.value.isPasswordProtected) {
                                 controller.showInlineStatus("Speak disabled in password fields.")
                             } else {
-                                val txt = currentInputConnection?.getTextBeforeCursor(300, 0)?.toString().orEmpty().trim()
+                                val txt = safeIcCall { it.getTextBeforeCursor(300, 0)?.toString() }.orEmpty().trim()
                                 if (txt.isEmpty()) {
                                     controller.showInlineStatus("Type or paste text first to speak aloud.")
+                                } else if (SensitiveDataDetector.inspect(txt).shouldBlockCloudUpload) {
+                                    controller.showInlineStatus("Blocked: Sensitive data will not be read aloud.")
                                 } else {
+                                    val detected = com.example.core.language.LanguageDetector.detect(txt).languageCode
+                                    val activeLayout = controller.state.value.activeLayout
                                     val locale = when {
-                                        controller.state.value.languageDetection.languageCode.startsWith("bn") -> "bn-BD"
-                                        controller.state.value.languageDetection.languageCode.startsWith("hi") -> "hi-IN"
-                                        controller.state.value.languageDetection.languageCode.startsWith("ar") -> "ar-SA"
-                                        else -> "en-US"
+                                        detected.startsWith("bn-Latn") -> "en-US"
+                                        detected.startsWith("bn") -> "bn-BD"
+                                        detected.startsWith("hi") -> "hi-IN"
+                                        detected.startsWith("ar") -> "ar-SA"
+                                        detected == "ja" -> "ja-JP"
+                                        detected == "zh" -> "zh-CN"
+                                        detected == "ko" -> "ko-KR"
+                                        detected == "ru" -> "ru-RU"
+                                        else -> currentPrefs.resolvePreferredTtsLocale(activeLayout)
                                     }
                                     speechTts.speak(txt, locale)
                                 }
@@ -616,88 +1025,113 @@ class LipiInputMethodService :
         val effectiveInfo = info ?: activeEditorInfo
         activeEditorInfo = effectiveInfo
         bindViewTreeOwners(window?.window?.decorView)
-        if (!lifecycleRegistry.currentState.isAtLeast(Lifecycle.State.STARTED)) {
-            lifecycleRegistry.currentState = Lifecycle.State.STARTED
+        if (lifecycleRegistry.currentState != Lifecycle.State.DESTROYED) {
+            if (!lifecycleRegistry.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+                lifecycleRegistry.currentState = Lifecycle.State.STARTED
+            }
+            lifecycleRegistry.currentState = Lifecycle.State.RESUMED
         }
-        lifecycleRegistry.currentState = Lifecycle.State.RESUMED
 
         serviceScope.launch(Dispatchers.IO) {
             database.clipboardDao().deleteExpired(System.currentTimeMillis())
         }
+        val isPassword = EditorInputClassifier.isPasswordField(effectiveInfo?.inputType ?: 0)
+        if (!isPassword && !AppLockSession.isCurrentlyLocked(currentPrefs.isAppLockConfigured())) {
+            serviceScope.launch {
+                val pending = prefsRepo.consumePendingSharedSmartReplyText()
+                if (!pending.isNullOrBlank()) {
+                    val check = SensitiveDataDetector.evaluateSmartReplyClipboard(
+                        rawText = pending,
+                        isPasswordField = false,
+                        isIncognitoOrPrivate = currentPrefs.incognitoMode || currentPrefs.operatingMode == UserOperatingMode.PRIVATE,
+                        isMarkedSensitiveByOs = false,
+                        autoBlockSensitiveData = currentPrefs.autoBlockSensitiveData
+                    )
+                    if (check is com.example.core.security.ClipboardPrivacyDecision.Allowed) {
+                        controller.setSmartReplySourceText(check.text, resetEmailMode = true)
+                        controller.setShowSmartReplyTab(true)
+                        controller.setSubPanel(KeyboardSubPanel.AI_COPILOT)
+                    }
+                }
+            }
+        }
 
         controller.attachInputBridge(object : InputBridge {
             override fun commitText(text: String) {
-                currentInputConnection?.commitText(text, 1)
+                lastSelfInputEditAtMs = android.os.SystemClock.elapsedRealtime()
+                safeIcCall { it.commitText(text, 1) }
             }
 
             override fun setComposingText(text: String) {
-                currentInputConnection?.setComposingText(text, 1)
+                lastSelfInputEditAtMs = android.os.SystemClock.elapsedRealtime()
+                safeIcCall { it.setComposingText(text, 1) }
             }
 
             override fun finishComposing() {
-                currentInputConnection?.finishComposingText()
+                lastSelfInputEditAtMs = android.os.SystemClock.elapsedRealtime()
+                safeIcCall { it.finishComposingText() }
             }
 
             override fun deleteSurrounding(beforeLength: Int, afterLength: Int) {
-                currentInputConnection?.deleteSurroundingText(beforeLength, afterLength)
+                lastSelfInputEditAtMs = android.os.SystemClock.elapsedRealtime()
+                safeIcCall { it.deleteSurroundingText(beforeLength, afterLength) }
             }
 
             override fun performEnter() {
-                val ic = currentInputConnection ?: return
-                val options = effectiveInfo?.imeOptions ?: 0
+                lastSelfInputEditAtMs = android.os.SystemClock.elapsedRealtime()
+                val infoNow = activeEditorInfo ?: effectiveInfo
+                val options = infoNow?.imeOptions ?: 0
                 val action = options and EditorInfo.IME_MASK_ACTION
                 val allowAction = (options and EditorInfo.IME_FLAG_NO_ENTER_ACTION) == 0 &&
                     action != EditorInfo.IME_ACTION_NONE &&
                     action != EditorInfo.IME_ACTION_UNSPECIFIED
-                val handled = if (allowAction) ic.performEditorAction(action) else false
+                val handled = if (allowAction) safeIcCall { it.performEditorAction(action) } == true else false
                 if (!handled) {
-                    sendDownUpKeyEvents(KeyEvent.KEYCODE_ENTER)
+                    runCatching { sendDownUpKeyEvents(KeyEvent.KEYCODE_ENTER) }
                 }
             }
 
             override fun moveCursor(delta: Int) {
-                val ic = currentInputConnection ?: return
-                val extracted = ic.getExtractedText(ExtractedTextRequest(), 0)
+                lastSelfInputEditAtMs = android.os.SystemClock.elapsedRealtime()
+                val extracted = safeIcCall { it.getExtractedText(ExtractedTextRequest(), 0) }
                 if (extracted != null && extracted.selectionStart >= 0) {
                     val target = (extracted.selectionStart + delta).coerceIn(0, extracted.text?.length ?: Int.MAX_VALUE)
-                    ic.setSelection(target, target)
+                    safeIcCall { it.setSelection(target, target) }
                 } else {
                     val key = if (delta < 0) KeyEvent.KEYCODE_DPAD_LEFT else KeyEvent.KEYCODE_DPAD_RIGHT
-                    repeat(abs(delta).coerceAtMost(20)) { sendDownUpKeyEvents(key) }
+                    repeat(abs(delta).coerceAtMost(20)) { runCatching { sendDownUpKeyEvents(key) } }
                 }
             }
 
             override fun selectAllText(): Boolean {
-                return currentInputConnection?.performContextMenuAction(android.R.id.selectAll) ?: false
+                return safeIcCall { it.performContextMenuAction(android.R.id.selectAll) } == true
+            }
+
+            override fun deleteSelection(): Boolean {
+                val selected = safeIcCall { it.getSelectedText(0) }
+                if (selected.isNullOrEmpty()) return false
+                lastSelfInputEditAtMs = android.os.SystemClock.elapsedRealtime()
+                return safeIcCall { it.commitText("", 1) } == true
             }
 
             override fun getContextSnapshot(): InputContextSnapshot {
-                val ic = currentInputConnection
-                val before = ic?.getTextBeforeCursor(300, 0)?.toString().orEmpty()
-                val after = ic?.getTextAfterCursor(100, 0)?.toString().orEmpty()
-                val inputType = effectiveInfo?.inputType ?: 0
-                val inputClass = inputType and InputType.TYPE_MASK_CLASS
-                val variation = inputType and InputType.TYPE_MASK_VARIATION
-                val isPassword = variation == InputType.TYPE_TEXT_VARIATION_PASSWORD ||
-                    variation == InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD ||
-                    variation == InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD ||
-                    variation == InputType.TYPE_NUMBER_VARIATION_PASSWORD
-                val isEmail = variation == InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS ||
-                    variation == InputType.TYPE_TEXT_VARIATION_WEB_EMAIL_ADDRESS
-                val isNumeric = inputClass == InputType.TYPE_CLASS_NUMBER ||
-                    inputClass == InputType.TYPE_CLASS_PHONE ||
-                    inputClass == InputType.TYPE_CLASS_DATETIME
-                val isUriOrCode = variation == InputType.TYPE_TEXT_VARIATION_URI
-                val noLearn = ((effectiveInfo?.imeOptions ?: 0) and EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING) != 0
+                val infoNow = activeEditorInfo ?: effectiveInfo
+                val before = safeIcCall { it.getTextBeforeCursor(300, 0)?.toString() }.orEmpty()
+                val after = safeIcCall { it.getTextAfterCursor(100, 0)?.toString() }.orEmpty()
+                val inputType = infoNow?.inputType ?: 0
+                val cls = EditorInputClassifier.classify(inputType)
+                val noLearn = ((infoNow?.imeOptions ?: 0) and EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING) != 0
+                val pkgName = infoNow?.packageName.orEmpty()
                 return InputContextSnapshot(
                     textBeforeCursor = before,
                     textAfterCursor = after,
-                    isPasswordField = isPassword,
-                    isEmailField = isEmail,
-                    isNumericField = isNumeric,
-                    isUriOrCodeField = isUriOrCode,
+                    isPasswordField = cls.isPassword,
+                    isEmailField = cls.isEmail,
+                    isEmailAppHost = !cls.isPassword && com.example.core.ai.SmartReplyContextDetector.isEmailHostApp(pkgName),
+                    isNumericField = cls.isNumeric,
+                    isUriOrCodeField = cls.isUri,
                     imeNoPersonalizedLearning = noLearn,
-                    packageName = effectiveInfo?.packageName.orEmpty(),
+                    packageName = pkgName,
                     platformTarget = PlatformTarget.ANDROID_HANDHELD_IME
                 )
             }
@@ -714,12 +1148,19 @@ class LipiInputMethodService :
     ) {
         super.onUpdateSelection(oldSelStart, oldSelEnd, newSelStart, newSelEnd, candidatesStart, candidatesEnd)
         if (candidatesStart == -1 && candidatesEnd == -1 && ::controller.isInitialized) {
-            controller.onExternalSelectionCleared()
+            val isRangeSelection = newSelStart != newSelEnd
+            val elapsedSinceOwnEditMs = android.os.SystemClock.elapsedRealtime() - lastSelfInputEditAtMs
+            // Ignore asynchronous host-app echoes immediately after our own composing/keystroke IPC
+            if (isRangeSelection || elapsedSinceOwnEditMs > 350L) {
+                controller.onExternalSelectionCleared()
+            }
         }
     }
 
     private fun cleanupInputSession() {
         voiceTranslateJob?.cancel()
+        voiceTranslateJob = null
+        voiceCommandGuard.reset()
         if (::universalVoiceEngine.isInitialized) {
             universalVoiceEngine.onInputSessionFinished()
         }
@@ -740,7 +1181,9 @@ class LipiInputMethodService :
     override fun onFinishInputView(finishingInput: Boolean) {
         super.onFinishInputView(finishingInput)
         cleanupInputSession()
-        if (lifecycleRegistry.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+        if (lifecycleRegistry.currentState != Lifecycle.State.DESTROYED &&
+            lifecycleRegistry.currentState.isAtLeast(Lifecycle.State.RESUMED)
+        ) {
             lifecycleRegistry.currentState = Lifecycle.State.STARTED
         }
     }
@@ -756,12 +1199,16 @@ class LipiInputMethodService :
             runCatching { unregisterReceiver(screenOffReceiver) }
             screenOffReceiverRegistered = false
         }
-        clipboardManager?.removePrimaryClipChangedListener(clipListener)
+        runCatching { clipboardManager?.removePrimaryClipChangedListener(clipListener) }
         if (::universalVoiceEngine.isInitialized) {
             universalVoiceEngine.release()
         }
-        speechTts.release()
-        if (lifecycleRegistry.currentState != Lifecycle.State.DESTROYED) {
+        if (::speechTts.isInitialized) {
+            speechTts.release()
+        }
+        if (lifecycleRegistry.currentState.isAtLeast(Lifecycle.State.CREATED) &&
+            lifecycleRegistry.currentState != Lifecycle.State.DESTROYED
+        ) {
             lifecycleRegistry.currentState = Lifecycle.State.DESTROYED
         }
         store.clear()

@@ -74,9 +74,12 @@ class ForensicBugHuntUiTest {
         composeRule.onNodeWithTag("nav_studio").performClick()
         composeRule.waitForIdle()
 
-        // Open AI Copilot and verify Ask AI field accepts text cleanly
+        // Open AI Copilot: Smart Reply tab opens by default; switch to AI Actions for Ask AI /calc
         composeRule.onNodeWithTag("key_space").performScrollTo()
         composeRule.onNodeWithTag("ime_ai_toolbar_btn").performScrollTo().performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("ime_copilot_tab_smart_reply").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("ime_copilot_tab_actions").performScrollTo().performClick()
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("ime_ask_ai_input").performScrollTo().performTextReplacement("/calc 100 * 5%")
         composeRule.onNodeWithTag("ime_ask_ai_send").performClick()
@@ -113,6 +116,13 @@ class ForensicBugHuntUiTest {
         composeRule.waitForIdle()
 
         composeRule.onNodeWithTag("uv_ime_panel").assertIsDisplayed()
+        // Verify Movie, Drama, Video, Meeting, Conversation, Live Translation are ALL visible in AUTO mode
+        composeRule.onNodeWithTag("uv_scenario_movie").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("uv_scenario_drama").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("uv_scenario_video").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("uv_scenario_meeting").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("uv_scenario_conversation").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("uv_scenario_live_translation").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithTag("uv_mode_manual").performScrollTo().performClick()
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("uv_mode_auto").performScrollTo().performClick()

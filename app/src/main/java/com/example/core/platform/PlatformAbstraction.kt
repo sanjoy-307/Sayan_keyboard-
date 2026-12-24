@@ -121,6 +121,7 @@ data class InputContextSnapshot(
     val textAfterCursor: String,
     val isPasswordField: Boolean = false,
     val isEmailField: Boolean = false,
+    val isEmailAppHost: Boolean = false,
     val isNumericField: Boolean = false,
     val isUriOrCodeField: Boolean = false,
     val imeNoPersonalizedLearning: Boolean = false,
@@ -136,5 +137,6 @@ interface InputBridge {
     fun performEnter()
     fun moveCursor(delta: Int)
     fun selectAllText(): Boolean = false
+    fun deleteSelection(): Boolean = false
     fun getContextSnapshot(): InputContextSnapshot
 }

@@ -14,7 +14,9 @@ object AiThemeGeneratorEngine {
 
     fun generateFromPrompt(prompt: String): CustomAiThemeSpec {
         val lower = prompt.trim().lowercase()
-        val isLight = lower.contains("light") || lower.contains("white") || lower.contains("paper") || lower.contains("pastel") || lower.contains("day")
+        val lastLightIdx = listOf("light", "white", "paper", "pastel", "day").maxOf { lower.lastIndexOf(it) }
+        val lastDarkIdx = listOf("dark", "night", "midnight", "amoled", "oled", "pitch black").maxOf { lower.lastIndexOf(it) }
+        val isLight = lastLightIdx >= 0 && lastLightIdx > lastDarkIdx
         val isAmoled = lower.contains("amoled") || lower.contains("pitch black") || lower.contains("oled")
         val isGlass = lower.contains("glass") || lower.contains("transparent") || lower.contains("crystal") || lower.contains("frosted")
         val isCyber = lower.contains("cyber") || lower.contains("neon") || lower.contains("futuristic") || lower.contains("matrix")
@@ -46,6 +48,14 @@ object AiThemeGeneratorEngine {
                 0xFF141926L,
                 0xFFF8FAFCL,
                 0xFF94A3B8L
+            )
+            lower.contains("pink") || lower.contains("sakura") || lower.contains("rose") -> PaletteBundle(
+                0xFF1F0A18L,
+                0xFF3A122CL,
+                0xFF2D1023L,
+                0xFF441835L,
+                0xFFFDF2F8L,
+                0xFFF9A8D4L
             )
             lower.contains("blue") || lower.contains("ocean") || lower.contains("cyber") -> PaletteBundle(
                 0xFF050C1EL,

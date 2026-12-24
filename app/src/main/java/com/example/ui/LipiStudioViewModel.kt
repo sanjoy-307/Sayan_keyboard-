@@ -11,10 +11,12 @@ import com.example.core.agent.AgentExecutionReport
 import com.example.core.agent.MultiAgentOrchestrator
 import com.example.core.ai.AiStreamEvent
 import com.example.core.ai.AiTaskKind
+import com.example.core.ai.EmailQuickIntent
 import com.example.core.ai.GeminiAiService
 import com.example.core.ai.IntentAndVerificationResult
 import com.example.core.ai.ModelRoute
 import com.example.core.ai.PrivacyGuardConfig
+import com.example.core.ai.ProviderPoolEntry
 import com.example.core.language.BanglishTransliterator
 import com.example.core.language.KeyboardLayoutKind
 import com.example.core.language.LanguageDetector
@@ -22,6 +24,8 @@ import com.example.core.language.OfflineDictionaryEngine
 import com.example.core.multimodal.DocumentMediaLoader
 import com.example.core.multimodal.SpeechAndTtsManager
 import com.example.core.multimodal.VoiceCommand
+import com.example.core.multimodal.VoiceCommandDispatcherGuard
+import com.example.core.multimodal.VoicePipelineLog
 import com.example.core.multimodal.VoiceUiState
 import com.example.core.platform.AiThemeGeneratorEngine
 import com.example.core.platform.CustomAiThemeSpec
@@ -35,7 +39,10 @@ import com.example.core.platform.UserOperatingMode
 import com.example.core.platform.WallpaperPreset
 import com.example.core.rag.LocalSemanticSearchEngine
 import com.example.core.rag.RagSearchResult
+import com.example.core.security.AppLockManager
+import com.example.core.security.AppLockSession
 import com.example.core.security.AuditRoute
+import com.example.core.security.ClipboardPrivacyDecision
 import com.example.core.security.KeystoreCryptoEngine
 import com.example.core.security.PrivacyAuditEntry
 import com.example.core.security.PrivacyAuditLog
@@ -90,6 +97,16 @@ sealed interface ImageGenUiState {
     data class Error(val message: String) : ImageGenUiState
 }
 
+sealed interface ProviderProbeUiState {
+    data object Idle : ProviderProbeUiState
+    data object Checking : ProviderProbeUiState
+    data class Result(
+        val message: String,
+        val isError: Boolean,
+        val diagnosticDetail: String? = null
+    ) : ProviderProbeUiState
+}
+
 data class ImeSetupStatus(
     val isEnabledInSystem: Boolean = false,
     val isSelectedDefault: Boolean = false
@@ -107,8 +124,17 @@ class LipiStudioViewModel(application: Application) : AndroidViewModel(applicati
     val universalVoiceEngine = UniversalVoiceEngine(viewModelScope, geminiService, speechTts)
     val universalVoiceState: StateFlow<UniversalVoiceUiState> = universalVoiceEngine.state
 
-    val preferences: StateFlow<KeyboardPreferences> = prefsRepo.preferences
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), KeyboardPreferences())
+    private val _preferences = MutableStateFlow(KeyboardPreferences())
+    val preferences: StateFlow<KeyboardPreferences> = _preferences.asStateFlow()
+
+    private val _prefsLoaded = MutableStateFlow(false)
+    val prefsLoaded: StateFlow<Boolean> = _prefsLoaded.asStateFlow()
+
+    private val _isAppUnlocked = MutableStateFlow(false)
+    val isAppUnlocked: StateFlow<Boolean> = _isAppUnlocked.asStateFlow()
+
+    private val _appLockError = MutableStateFlow<String?>(null)
+    val appLockError: StateFlow<String?> = _appLockError.asStateFlow()
 
     val clipboardItems: StateFlow<List<ClipboardItemEntity>> = database.clipboardDao().observeAll()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
@@ -134,6 +160,54 @@ class LipiStudioViewModel(application: Application) : AndroidViewModel(applicati
     val auditEntries: StateFlow<List<PrivacyAuditEntry>> = PrivacyAuditLog.entries
     val voiceState: StateFlow<VoiceUiState> = speechTts.voiceState
     val isTtsSpeaking: StateFlow<Boolean> = speechTts.isTtsSpeaking
+
+    private val _providerPoolEntries = MutableStateFlow<List<ProviderPoolEntry>>(geminiService.getProviderPoolReport())
+    val providerPoolEntries: StateFlow<List<ProviderPoolEntry>> = _providerPoolEntries.asStateFlow()
+
+    private val _imageLaneStatus = MutableStateFlow<ProviderPoolEntry>(geminiService.getImageLaneStatus())
+    val imageLaneStatus: StateFlow<ProviderPoolEntry> = _imageLaneStatus.asStateFlow()
+
+    private val _providerProbeState = MutableStateFlow<ProviderProbeUiState>(ProviderProbeUiState.Idle)
+    val providerProbeState: StateFlow<ProviderProbeUiState> = _providerProbeState.asStateFlow()
+
+    init {
+        viewModelScope.launch {
+            geminiService.providerHealthFlow.collect {
+                _providerPoolEntries.value = geminiService.getProviderPoolReport()
+            }
+        }
+    }
+
+    fun refreshProviderPool() {
+        _providerPoolEntries.value = geminiService.getProviderPoolReport()
+        _imageLaneStatus.value = geminiService.getImageLaneStatus()
+    }
+
+    fun runLiveProviderCheck() {
+        if (_providerProbeState.value is ProviderProbeUiState.Checking) return
+        _providerProbeState.value = ProviderProbeUiState.Checking
+        viewModelScope.launch {
+            val res = geminiService.probeProviderPool(currentGuard())
+            refreshProviderPool()
+            res.fold(
+                onSuccess = { resp ->
+                    val failoverNote = if (resp.usedFailover) " (via failover, ${resp.attempts.size} attempts)" else ""
+                    _providerProbeState.value = ProviderProbeUiState.Result(
+                        message = "Sayan AI is connected and ready.",
+                        isError = false,
+                        diagnosticDetail = "Connected to ${resp.providerDisplayName} (${resp.modelId}) in ${resp.latencyMs}ms$failoverNote."
+                    )
+                },
+                onFailure = { err ->
+                    _providerProbeState.value = ProviderProbeUiState.Result(
+                        message = "Sayan AI is currently unavailable. Core keyboard features continue normally offline.",
+                        isError = true,
+                        diagnosticDetail = geminiService.formatUserFacingAiError(err)
+                    )
+                }
+            )
+        }
+    }
 
     private val _sandboxText = MutableStateFlow("")
     val sandboxText: StateFlow<String> = _sandboxText.asStateFlow()
@@ -185,7 +259,11 @@ class LipiStudioViewModel(application: Application) : AndroidViewModel(applicati
     private val _ragResults = MutableStateFlow<List<RagSearchResult>>(emptyList())
     val ragResults: StateFlow<List<RagSearchResult>> = _ragResults.asStateFlow()
 
+    private val _openAiLabTrigger = MutableStateFlow(0)
+    val openAiLabTrigger: StateFlow<Int> = _openAiLabTrigger.asStateFlow()
+
     private var activeAiJob: Job? = null
+    private val voiceCommandGuard = VoiceCommandDispatcherGuard()
     private var intentVerifyJob: Job? = null
     private var multimodalJob: Job? = null
     private var imageGenJob: Job? = null
@@ -201,6 +279,19 @@ class LipiStudioViewModel(application: Application) : AndroidViewModel(applicati
                 word = word,
                 languageCode = preferences.value.activeLayout.shortCode
             )
+        },
+        onLayoutChanged = { newLayout ->
+            if (speechTts.isListening()) {
+                speechTts.cancelListening()
+                speechTts.resetVoiceState()
+            }
+            if (speechTts.isTtsSpeaking.value) {
+                speechTts.stopSpeaking()
+            }
+            val synced = _preferences.value.withLayoutSwitched(newLayout)
+            _preferences.value = synced
+            universalVoiceEngine.syncPreferences(synced)
+            updatePrefs { it.withLayoutSwitched(newLayout) }
         }
     )
 
@@ -208,6 +299,18 @@ class LipiStudioViewModel(application: Application) : AndroidViewModel(applicati
 
     init {
         refreshImeStatus()
+        viewModelScope.launch {
+            prefsRepo.preferences.collect { loaded ->
+                val isFirstEmission = !_prefsLoaded.value
+                _preferences.value = loaded
+                if (isFirstEmission) {
+                    val initiallyUnlocked = !loaded.isAppLockConfigured()
+                    _isAppUnlocked.value = initiallyUnlocked
+                    AppLockSession.setUnlocked(initiallyUnlocked)
+                    _prefsLoaded.value = true
+                }
+            }
+        }
         speechTts.initTts()
 
         viewModelScope.launch(Dispatchers.IO) {
@@ -279,6 +382,14 @@ class LipiStudioViewModel(application: Application) : AndroidViewModel(applicati
                 return hasText
             }
 
+            override fun deleteSelection(): Boolean {
+                if (!sandboxSelectAll) return false
+                sandboxSelectAll = false
+                _sandboxText.value = ""
+                _sandboxCursor.value = 0
+                return true
+            }
+
             override fun getContextSnapshot(): InputContextSnapshot {
                 val cur = _sandboxText.value
                 val pos = _sandboxCursor.value.coerceIn(0, cur.length)
@@ -310,7 +421,16 @@ class LipiStudioViewModel(application: Application) : AndroidViewModel(applicati
                 }
                 if (st is VoiceUiState.FinalResult) {
                     val uvSnap = universalVoiceEngine.state.value
-                    if (uvSnap.isMicActive && st.detectedCommand !is VoiceCommand.StopListening) {
+                    val cmdOverridesUv = st.detectedCommand is VoiceCommand.StopListening ||
+                        st.detectedCommand is VoiceCommand.StopSpeaking ||
+                        st.detectedCommand is VoiceCommand.OpenMeetingMode ||
+                        st.detectedCommand is VoiceCommand.OpenMovieMode ||
+                        st.detectedCommand is VoiceCommand.SwitchBangla ||
+                        st.detectedCommand is VoiceCommand.SwitchEnglish ||
+                        st.detectedCommand is VoiceCommand.SwitchHindi ||
+                        st.detectedCommand is VoiceCommand.SwitchArabic ||
+                        st.detectedCommand is VoiceCommand.SetPreferredLanguage
+                    if (uvSnap.isSessionActive && uvSnap.isMicActive && !cmdOverridesUv) {
                         val shouldInsert = uvSnap.insertIntoFieldOnNextResult
                         val capturedEpoch = uvSnap.activeTargetHostEpoch
                         universalVoiceEngine.translateUtterance(
@@ -326,10 +446,20 @@ class LipiStudioViewModel(application: Application) : AndroidViewModel(applicati
                         speechTts.resetVoiceState()
                         return@collect
                     }
-                    when (val cmd = st.detectedCommand) {
+                    val detectedCmd = st.detectedCommand
+                    if (detectedCmd != null) {
+                        VoicePipelineLog.record("INTENT", "cmd=${detectedCmd::class.simpleName}")
+                        if (!voiceCommandGuard.shouldExecute(detectedCmd)) {
+                            speechTts.resetVoiceState()
+                            return@collect
+                        }
+                        activeAiJob?.cancel()
+                        activeAiJob = null
+                        VoicePipelineLog.record("ACTION", "dispatch=${detectedCmd::class.simpleName}")
+                    }
+                    when (val cmd = detectedCmd) {
                         is VoiceCommand.ClearText -> {
-                            clearSandbox()
-                            keyboardController.showInlineStatus("Cleared input field.")
+                            keyboardController.requestClearAllConfirmation()
                         }
                         is VoiceCommand.SelectAll -> keyboardController.onSelectAll()
                         is VoiceCommand.DeleteWord -> {
@@ -359,24 +489,44 @@ class LipiStudioViewModel(application: Application) : AndroidViewModel(applicati
                             }
                         }
                         is VoiceCommand.CutText -> {
-                            val text = (_sandboxText.value + _sandboxComposing.value).trim()
-                            if (text.isBlank()) {
-                                keyboardController.showInlineStatus("No text to cut.")
+                            if (keyboardController.state.value.isPasswordProtected) {
+                                keyboardController.showInlineStatus("Cut blocked in password fields.")
                             } else {
-                                val cm = appContext.getSystemService(android.content.ClipboardManager::class.java)
-                                cm?.setPrimaryClip(android.content.ClipData.newPlainText("Sayan Keyboard", text))
-                                clearSandbox()
-                                keyboardController.showInlineStatus("Cut text to clipboard.")
+                                val text = (_sandboxText.value + _sandboxComposing.value).trim()
+                                if (text.isBlank()) {
+                                    keyboardController.showInlineStatus("No text to cut.")
+                                } else {
+                                    val sensitive = SensitiveDataDetector.inspect(text).hasSensitiveData
+                                    val cm = appContext.getSystemService(android.content.ClipboardManager::class.java)
+                                    val clip = android.content.ClipData.newPlainText("Sayan Keyboard", text)
+                                    if (sensitive && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+                                        clip.description.extras = android.os.PersistableBundle().apply {
+                                            putBoolean(android.content.ClipDescription.EXTRA_IS_SENSITIVE, true)
+                                        }
+                                    }
+                                    cm?.setPrimaryClip(clip)
+                                    clearSandbox()
+                                    keyboardController.showInlineStatus(if (sensitive) "Cut sensitive text (protected)." else "Cut text to clipboard.")
+                                }
                             }
                         }
                         is VoiceCommand.PasteText -> {
-                            val cm = appContext.getSystemService(android.content.ClipboardManager::class.java)
-                            val pasted = cm?.primaryClip?.getItemAt(0)?.coerceToText(appContext)?.toString().orEmpty()
-                            if (pasted.isBlank()) {
-                                keyboardController.showInlineStatus("Clipboard is empty.")
+                            if (keyboardController.state.value.isPasswordProtected ||
+                                AppLockSession.isCurrentlyLocked(preferences.value.isAppLockConfigured())
+                            ) {
+                                keyboardController.showInlineStatus("Voice paste blocked for security.")
                             } else {
-                                keyboardController.commitTextDirect(pasted)
-                                keyboardController.showInlineStatus("Pasted from clipboard.")
+                                val cm = appContext.getSystemService(android.content.ClipboardManager::class.java)
+                                val clip = runCatching { cm?.primaryClip }.getOrNull()
+                                val pasted = if (clip != null && clip.itemCount > 0) {
+                                    runCatching { clip.getItemAt(0)?.coerceToText(appContext)?.toString() }.getOrNull().orEmpty()
+                                } else ""
+                                if (pasted.isBlank()) {
+                                    keyboardController.showInlineStatus("Clipboard is empty.")
+                                } else {
+                                    keyboardController.commitTextDirect(pasted)
+                                    keyboardController.showInlineStatus("Pasted from clipboard.")
+                                }
                             }
                         }
                         is VoiceCommand.UndoAction -> {
@@ -398,35 +548,18 @@ class LipiStudioViewModel(application: Application) : AndroidViewModel(applicati
                             keyboardController.showInlineStatus("Keyboard voice session closed.")
                         }
                         is VoiceCommand.StartVoice -> {
-                            val tag = when (keyboardController.state.value.activeLayout) {
-                                KeyboardLayoutKind.BANGLA_PHONETIC,
-                                KeyboardLayoutKind.BANGLA_FIXED,
-                                KeyboardLayoutKind.BANGLA_PROVAT,
-                                KeyboardLayoutKind.BANGLA_NATIONAL,
-                                KeyboardLayoutKind.BANGLA_CUSTOM -> "bn-BD"
-                                KeyboardLayoutKind.HINDI_DEVANAGARI -> "hi-IN"
-                                KeyboardLayoutKind.ARABIC_STANDARD -> "ar-SA"
-                                KeyboardLayoutKind.BANGLISH_HYBRID,
-                                KeyboardLayoutKind.ENGLISH_QWERTY -> "en-US"
-                            }
-                            speechTts.startListening(tag)
+                            val prefs = preferences.value
+                            val tag = prefs.resolveVoiceLocale(keyboardController.state.value.activeLayout)
+                            speechTts.startListening(
+                                languageTag = tag,
+                                silenceTimeoutMs = prefs.voiceSilenceTimeoutSec * 1000L,
+                                autoStopEnabled = prefs.voiceAutoStopEnabled
+                            )
                         }
-                        is VoiceCommand.SwitchBangla -> {
-                            keyboardController.setLayout(KeyboardLayoutKind.BANGLA_PHONETIC)
-                            updatePrefs { it.copy(activeLayout = KeyboardLayoutKind.BANGLA_PHONETIC) }
-                        }
-                        is VoiceCommand.SwitchEnglish -> {
-                            keyboardController.setLayout(KeyboardLayoutKind.ENGLISH_QWERTY)
-                            updatePrefs { it.copy(activeLayout = KeyboardLayoutKind.ENGLISH_QWERTY) }
-                        }
-                        is VoiceCommand.SwitchHindi -> {
-                            keyboardController.setLayout(KeyboardLayoutKind.HINDI_DEVANAGARI)
-                            updatePrefs { it.copy(activeLayout = KeyboardLayoutKind.HINDI_DEVANAGARI) }
-                        }
-                        is VoiceCommand.SwitchArabic -> {
-                            keyboardController.setLayout(KeyboardLayoutKind.ARABIC_STANDARD)
-                            updatePrefs { it.copy(activeLayout = KeyboardLayoutKind.ARABIC_STANDARD) }
-                        }
+                        is VoiceCommand.SwitchBangla -> switchLanguageFromVoice(KeyboardLayoutKind.BANGLA_PHONETIC)
+                        is VoiceCommand.SwitchEnglish -> switchLanguageFromVoice(KeyboardLayoutKind.ENGLISH_QWERTY)
+                        is VoiceCommand.SwitchHindi -> switchLanguageFromVoice(KeyboardLayoutKind.HINDI_DEVANAGARI)
+                        is VoiceCommand.SwitchArabic -> switchLanguageFromVoice(KeyboardLayoutKind.ARABIC_STANDARD)
                         is VoiceCommand.EnableIncognito -> updatePrefs { it.copy(incognitoMode = true) }
                         is VoiceCommand.OpenCalculator -> {
                             keyboardController.setSubPanel(KeyboardSubPanel.TOOLS, toolTabIndex = 0)
@@ -444,8 +577,56 @@ class LipiStudioViewModel(application: Application) : AndroidViewModel(applicati
                             keyboardController.setSubPanel(KeyboardSubPanel.TOOLS)
                             keyboardController.showInlineStatus("Opened Pro Tools.")
                         }
+                        is VoiceCommand.OpenMovieMode -> {
+                            val uvCur = universalVoiceEngine.state.value
+                            if (uvCur.isMicActive || uvCur.isTranslatingChunk) {
+                                universalVoiceEngine.pauseSession()
+                            }
+                            universalVoiceEngine.selectScenario(
+                                scenario = UniversalVoiceScenario.MOVIE_VIDEO,
+                                hasMicPermission = true
+                            )
+                            keyboardController.setSubPanel(KeyboardSubPanel.UNIVERSAL_VOICE)
+                            keyboardController.showInlineStatus("Opened Movie / Video translate mode.")
+                        }
+                        is VoiceCommand.OpenMeetingMode -> {
+                            val uvCur = universalVoiceEngine.state.value
+                            if (uvCur.isMicActive || uvCur.isTranslatingChunk) {
+                                universalVoiceEngine.pauseSession()
+                            }
+                            universalVoiceEngine.selectScenario(
+                                scenario = UniversalVoiceScenario.MEETING,
+                                hasMicPermission = true
+                            )
+                            keyboardController.setSubPanel(KeyboardSubPanel.UNIVERSAL_VOICE)
+                            keyboardController.showInlineStatus("Opened Meeting mode.")
+                        }
+                        is VoiceCommand.SmartReply -> {
+                            keyboardController.setSubPanel(KeyboardSubPanel.AI_COPILOT)
+                            keyboardController.generateSmartReplies(incomingOverride = _sandboxText.value.trim().ifBlank { null })
+                            keyboardController.showInlineStatus("Generating Smart Replies...")
+                        }
+                        is VoiceCommand.WriteEmailReply -> {
+                            keyboardController.setSmartReplyEmailMode(true)
+                            keyboardController.setSubPanel(KeyboardSubPanel.AI_COPILOT)
+                            keyboardController.generateSmartReplies(
+                                incomingOverride = _sandboxText.value.trim().ifBlank { null },
+                                emailIntent = EmailQuickIntent.REPLY_PROFESSIONALLY
+                            )
+                            keyboardController.showInlineStatus("Drafting professional email reply...")
+                        }
+                        is VoiceCommand.SetPreferredLanguage -> {
+                            setUvPreferredLanguage(cmd.languageCode)
+                            val label = _preferences.value.preferredLanguageLabel(_preferences.value.activeLayout)
+                            keyboardController.showInlineStatus("Preferred language set to $label.")
+                        }
+                        is VoiceCommand.StopSpeaking -> {
+                            speechTts.stopSpeaking()
+                            keyboardController.showInlineStatus("Speech output stopped.")
+                        }
                         is VoiceCommand.StopListening -> {
                             speechTts.stopListening()
+                            speechTts.stopSpeaking()
                             universalVoiceEngine.stopSession(generateSummaryIfMeeting = false)
                             keyboardController.showInlineStatus("Voice listening stopped.")
                         }
@@ -460,18 +641,412 @@ class LipiStudioViewModel(application: Application) : AndroidViewModel(applicati
                             runTranslation(payload, cmd.targetLanguage)
                         }
                         null -> {
-                            val cur = _sandboxText.value
-                            val needsLeadingSpace = cur.isNotEmpty() && !cur.endsWith(" ") && !cur.endsWith("\n") && !sandboxSelectAll
-                            val textToInsert = (if (needsLeadingSpace) " " else "") + st.text
-                            keyboardController.commitTextDirect(textToInsert)
+                            handleSandboxDictationFinalResult(st)
                         }
                     }
-                    if (st.detectedCommand !is VoiceCommand.StopListening) {
+                    if (st.detectedCommand !is VoiceCommand.StopListening &&
+                        st.detectedCommand !is VoiceCommand.StopSpeaking &&
+                        st.detectedCommand !is VoiceCommand.StartVoice
+                    ) {
                         speechTts.resetVoiceState()
                     }
                 }
             }
         }
+    }
+
+    private fun handleSandboxDictationFinalResult(st: VoiceUiState.FinalResult) {
+        val activeLayout = keyboardController.state.value.activeLayout
+        val preferBanglish = activeLayout == KeyboardLayoutKind.BANGLISH_HYBRID
+        val candidates = st.rawCandidates.ifEmpty { listOf(st.text) }
+        val localCleaned = com.example.core.multimodal.VoiceCommandParser.cleanImperfectDictation(
+            raw = st.text,
+            preferBanglish = preferBanglish
+        ).ifBlank { st.text }
+        val guard = currentGuard()
+        val shouldRefine = guard.allowCloudAi &&
+            !guard.incognitoMode &&
+            geminiService.isNetworkOnline() &&
+            com.example.core.multimodal.VoiceCommandParser.shouldRefineWithAi(candidates, st.text, preferBanglish)
+
+        fun insertText(value: String) {
+            val cur = _sandboxText.value
+            val needsLeadingSpace = cur.isNotEmpty() && !cur.endsWith(" ") && !cur.endsWith("\n") && !sandboxSelectAll
+            val textToInsert = (if (needsLeadingSpace) " " else "") + value
+            keyboardController.commitTextDirect(textToInsert)
+        }
+
+        if (!shouldRefine) {
+            insertText(localCleaned)
+            return
+        }
+        val (targetLangLabel, scriptRule) = when (activeLayout) {
+            KeyboardLayoutKind.BANGLISH_HYBRID -> "Banglish" to "Write natural Romanized Bengali (Banglish) in Latin letters, keeping English loanwords in English"
+            KeyboardLayoutKind.BANGLA_PHONETIC,
+            KeyboardLayoutKind.BANGLA_FIXED,
+            KeyboardLayoutKind.BANGLA_PROVAT,
+            KeyboardLayoutKind.BANGLA_NATIONAL,
+            KeyboardLayoutKind.BANGLA_CUSTOM -> "Bangla" to "Write natural Bangla script (বাংলা), keeping English technical terms/names accurate"
+            KeyboardLayoutKind.HINDI_DEVANAGARI -> "Hindi" to "Write natural Hindi Devanagari script (हिन्दी)"
+            KeyboardLayoutKind.ARABIC_STANDARD -> "Arabic" to "Write natural Arabic script (العربية)"
+            KeyboardLayoutKind.ENGLISH_QWERTY -> "English" to "Write natural English"
+        }
+        val capturedEpoch = keyboardController.currentHostAttachEpoch()
+        val recentBefore = _sandboxText.value.takeLast(120)
+        keyboardController.showInlineStatus("Refining speech ($targetLangLabel)...")
+        viewModelScope.launch {
+            val refined = geminiService.refineDictationTranscript(
+                candidates = candidates,
+                targetLanguageLabel = targetLangLabel,
+                targetScriptRule = scriptRule,
+                recentContextBeforeCursor = recentBefore,
+                guard = guard
+            )
+            if (keyboardController.currentHostAttachEpoch() != capturedEpoch) return@launch
+            keyboardController.dismissAiPreview()
+            insertText(refined?.takeIf { it.isNotBlank() } ?: localCleaned)
+        }
+    }
+
+    /**
+     * Called when the host activity backgrounds or rotates.
+     * Immediately kills any active microphone capture so background audio is never recorded.
+     * Preserves Meeting transcript & notes across rotation and temporary backgrounding.
+     */
+    fun onHostBackgrounded(isConfigChange: Boolean = false, relockApp: Boolean = !isConfigChange) {
+        if (!isConfigChange) {
+            speechTts.cancelListening()
+            speechTts.resetVoiceState()
+        }
+        universalVoiceEngine.onHostBackgrounded(isConfigChange = isConfigChange)
+        if (!isConfigChange && relockApp && preferences.value.isAppLockConfigured()) {
+            lockApp()
+        }
+    }
+
+    fun lockApp() {
+        if (preferences.value.isAppLockConfigured()) {
+            _isAppUnlocked.value = false
+            AppLockSession.lock()
+            _appLockError.value = null
+        }
+    }
+
+    fun clearAppLockError() {
+        _appLockError.value = null
+    }
+
+    fun enableAppLock(pin: String, enableBiometric: Boolean = false): Boolean {
+        if (!AppLockManager.isValidPinFormat(pin)) {
+            _appLockError.value = "PIN must be ${AppLockManager.MIN_PIN_LENGTH}–${AppLockManager.MAX_PIN_LENGTH} digits."
+            return false
+        }
+        val record = AppLockManager.hashPin(pin)
+        val current = _preferences.value
+        val updated = current.copy(
+            appLockEnabled = true,
+            biometricUnlockEnabled = enableBiometric,
+            appLockPinHash = record.hash,
+            appLockPinSalt = record.saltHex,
+            appLockFailedAttempts = 0,
+            appLockLockoutUntilMs = 0L,
+            appLockLockoutUntilElapsedMs = 0L,
+            appLockLockoutBootCount = -1
+        )
+        _preferences.value = updated
+        _isAppUnlocked.value = true
+        AppLockSession.setUnlocked(true)
+        AppLockManager.resetMonotonicLockoutAnchor()
+        _appLockError.value = null
+        viewModelScope.launch(Dispatchers.IO) {
+            prefsRepo.update {
+                it.copy(
+                    appLockEnabled = true,
+                    biometricUnlockEnabled = enableBiometric,
+                    appLockPinHash = record.hash,
+                    appLockPinSalt = record.saltHex,
+                    appLockFailedAttempts = 0,
+                    appLockLockoutUntilMs = 0L,
+                    appLockLockoutUntilElapsedMs = 0L,
+                    appLockLockoutBootCount = -1
+                )
+            }
+        }
+        PrivacyAuditLog.record("App Lock", AuditRoute.ON_DEVICE_ONLY, "Enabled App Lock with salted PBKDF2 PIN.")
+        return true
+    }
+
+    fun changeAppLockPin(currentPin: String, newPin: String): Boolean {
+        val prefs = _preferences.value
+        if (!prefs.isAppLockConfigured()) {
+            return enableAppLock(newPin, prefs.biometricUnlockEnabled)
+        }
+        val bootCount = AppLockManager.currentBootCount(appContext)
+        if (AppLockManager.isLockedOut(
+                lockoutUntilMs = prefs.appLockLockoutUntilMs,
+                lockoutUntilElapsedMs = prefs.appLockLockoutUntilElapsedMs,
+                lockoutBootCount = prefs.appLockLockoutBootCount,
+                currentBootCount = bootCount
+            )
+        ) {
+            val sec = AppLockManager.remainingLockoutSeconds(
+                lockoutUntilMs = prefs.appLockLockoutUntilMs,
+                lockoutUntilElapsedMs = prefs.appLockLockoutUntilElapsedMs,
+                lockoutBootCount = prefs.appLockLockoutBootCount,
+                currentBootCount = bootCount
+            )
+            _appLockError.value = "Locked out due to failed attempts. Try again in ${sec}s."
+            return false
+        }
+        if (!AppLockManager.verifyPin(currentPin, prefs.appLockPinHash, prefs.appLockPinSalt)) {
+            recordFailedPinAttempt()
+            return false
+        }
+        if (!AppLockManager.isValidPinFormat(newPin)) {
+            _appLockError.value = "New PIN must be ${AppLockManager.MIN_PIN_LENGTH}–${AppLockManager.MAX_PIN_LENGTH} digits."
+            return false
+        }
+        val record = AppLockManager.hashPin(newPin)
+        _preferences.value = prefs.copy(
+            appLockPinHash = record.hash,
+            appLockPinSalt = record.saltHex,
+            appLockFailedAttempts = 0,
+            appLockLockoutUntilMs = 0L,
+            appLockLockoutUntilElapsedMs = 0L,
+            appLockLockoutBootCount = -1
+        )
+        _appLockError.value = null
+        viewModelScope.launch(Dispatchers.IO) {
+            prefsRepo.update {
+                it.copy(
+                    appLockPinHash = record.hash,
+                    appLockPinSalt = record.saltHex,
+                    appLockFailedAttempts = 0,
+                    appLockLockoutUntilMs = 0L,
+                    appLockLockoutUntilElapsedMs = 0L,
+                    appLockLockoutBootCount = -1
+                )
+            }
+        }
+        PrivacyAuditLog.record("App Lock", AuditRoute.ON_DEVICE_ONLY, "PIN updated successfully.")
+        return true
+    }
+
+    fun disableAppLock(currentPin: String): Boolean {
+        val prefs = _preferences.value
+        if (!prefs.isAppLockConfigured()) {
+            _isAppUnlocked.value = true
+            AppLockSession.setUnlocked(true)
+            return true
+        }
+        val bootCount = AppLockManager.currentBootCount(appContext)
+        if (AppLockManager.isLockedOut(
+                lockoutUntilMs = prefs.appLockLockoutUntilMs,
+                lockoutUntilElapsedMs = prefs.appLockLockoutUntilElapsedMs,
+                lockoutBootCount = prefs.appLockLockoutBootCount,
+                currentBootCount = bootCount
+            )
+        ) {
+            val sec = AppLockManager.remainingLockoutSeconds(
+                lockoutUntilMs = prefs.appLockLockoutUntilMs,
+                lockoutUntilElapsedMs = prefs.appLockLockoutUntilElapsedMs,
+                lockoutBootCount = prefs.appLockLockoutBootCount,
+                currentBootCount = bootCount
+            )
+            _appLockError.value = "Locked out due to failed attempts. Try again in ${sec}s."
+            return false
+        }
+        if (!AppLockManager.verifyPin(currentPin, prefs.appLockPinHash, prefs.appLockPinSalt)) {
+            recordFailedPinAttempt()
+            return false
+        }
+        _preferences.value = prefs.copy(
+            appLockEnabled = false,
+            biometricUnlockEnabled = false,
+            appLockPinHash = "",
+            appLockPinSalt = "",
+            appLockFailedAttempts = 0,
+            appLockLockoutUntilMs = 0L,
+            appLockLockoutUntilElapsedMs = 0L,
+            appLockLockoutBootCount = -1
+        )
+        _isAppUnlocked.value = true
+        AppLockSession.setUnlocked(true)
+        AppLockManager.resetMonotonicLockoutAnchor()
+        _appLockError.value = null
+        viewModelScope.launch(Dispatchers.IO) {
+            prefsRepo.update {
+                it.copy(
+                    appLockEnabled = false,
+                    biometricUnlockEnabled = false,
+                    appLockPinHash = "",
+                    appLockPinSalt = "",
+                    appLockFailedAttempts = 0,
+                    appLockLockoutUntilMs = 0L,
+                    appLockLockoutUntilElapsedMs = 0L,
+                    appLockLockoutBootCount = -1
+                )
+            }
+        }
+        PrivacyAuditLog.record("App Lock", AuditRoute.ON_DEVICE_ONLY, "App Lock disabled after PIN verification.")
+        return true
+    }
+
+    fun setBiometricUnlockEnabled(enabled: Boolean) {
+        val prefs = _preferences.value
+        if (!prefs.isAppLockConfigured() && enabled) {
+            _appLockError.value = "Set a PIN first before enabling biometric unlock."
+            return
+        }
+        _preferences.value = prefs.copy(biometricUnlockEnabled = enabled)
+        viewModelScope.launch {
+            prefsRepo.update { it.copy(biometricUnlockEnabled = enabled) }
+        }
+    }
+
+    fun unlockWithPin(pin: String, nowMs: Long = System.currentTimeMillis()): Boolean {
+        val prefs = _preferences.value
+        if (!prefs.isAppLockConfigured()) {
+            _isAppUnlocked.value = true
+            AppLockSession.setUnlocked(true)
+            _appLockError.value = null
+            return true
+        }
+        val bootCount = AppLockManager.currentBootCount(appContext)
+        if (AppLockManager.isLockedOut(
+                lockoutUntilMs = prefs.appLockLockoutUntilMs,
+                nowMs = nowMs,
+                lockoutUntilElapsedMs = prefs.appLockLockoutUntilElapsedMs,
+                lockoutBootCount = prefs.appLockLockoutBootCount,
+                currentBootCount = bootCount
+            )
+        ) {
+            val sec = AppLockManager.remainingLockoutSeconds(
+                lockoutUntilMs = prefs.appLockLockoutUntilMs,
+                nowMs = nowMs,
+                lockoutUntilElapsedMs = prefs.appLockLockoutUntilElapsedMs,
+                lockoutBootCount = prefs.appLockLockoutBootCount,
+                currentBootCount = bootCount
+            )
+            _appLockError.value = "Too many failed attempts. Try again in ${sec}s."
+            return false
+        }
+        return if (AppLockManager.verifyPin(pin, prefs.appLockPinHash, prefs.appLockPinSalt)) {
+            _preferences.value = prefs.copy(
+                appLockFailedAttempts = 0,
+                appLockLockoutUntilMs = 0L,
+                appLockLockoutUntilElapsedMs = 0L,
+                appLockLockoutBootCount = -1
+            )
+            _isAppUnlocked.value = true
+            AppLockSession.setUnlocked(true)
+            AppLockManager.resetMonotonicLockoutAnchor()
+            _appLockError.value = null
+            viewModelScope.launch {
+                prefsRepo.update {
+                    it.copy(
+                        appLockFailedAttempts = 0,
+                        appLockLockoutUntilMs = 0L,
+                        appLockLockoutUntilElapsedMs = 0L,
+                        appLockLockoutBootCount = -1
+                    )
+                }
+            }
+            true
+        } else {
+            recordFailedPinAttempt(nowMs)
+            false
+        }
+    }
+
+    fun onBiometricSuccess() {
+        val prefs = _preferences.value
+        val bootCount = AppLockManager.currentBootCount(appContext)
+        if (AppLockManager.isLockedOut(
+                lockoutUntilMs = prefs.appLockLockoutUntilMs,
+                lockoutUntilElapsedMs = prefs.appLockLockoutUntilElapsedMs,
+                lockoutBootCount = prefs.appLockLockoutBootCount,
+                currentBootCount = bootCount
+            )
+        ) {
+            val sec = AppLockManager.remainingLockoutSeconds(
+                lockoutUntilMs = prefs.appLockLockoutUntilMs,
+                lockoutUntilElapsedMs = prefs.appLockLockoutUntilElapsedMs,
+                lockoutBootCount = prefs.appLockLockoutBootCount,
+                currentBootCount = bootCount
+            )
+            _appLockError.value = "Too many failed attempts. Try again in ${sec}s."
+            return
+        }
+        _preferences.value = prefs.copy(
+            appLockFailedAttempts = 0,
+            appLockLockoutUntilMs = 0L,
+            appLockLockoutUntilElapsedMs = 0L,
+            appLockLockoutBootCount = -1
+        )
+        _isAppUnlocked.value = true
+        AppLockSession.setUnlocked(true)
+        AppLockManager.resetMonotonicLockoutAnchor()
+        _appLockError.value = null
+        viewModelScope.launch {
+            prefsRepo.update {
+                it.copy(
+                    appLockFailedAttempts = 0,
+                    appLockLockoutUntilMs = 0L,
+                    appLockLockoutUntilElapsedMs = 0L,
+                    appLockLockoutBootCount = -1
+                )
+            }
+        }
+    }
+
+    fun onBiometricError(message: String) {
+        if (message.isNotBlank()) {
+            _appLockError.value = message
+        }
+    }
+
+    private fun recordFailedPinAttempt(nowMs: Long = System.currentTimeMillis()) {
+        val prefs = _preferences.value
+        val bootCount = AppLockManager.currentBootCount(appContext)
+        val outcome = AppLockManager.recordFailedAttempt(
+            currentAttempts = prefs.appLockFailedAttempts,
+            nowMs = nowMs,
+            bootCount = bootCount
+        )
+        _preferences.value = prefs.copy(
+            appLockFailedAttempts = outcome.attempts,
+            appLockLockoutUntilMs = outcome.lockoutUntilMs,
+            appLockLockoutUntilElapsedMs = outcome.lockoutUntilElapsedMs,
+            appLockLockoutBootCount = outcome.lockoutBootCount
+        )
+        _appLockError.value = if (outcome.isLockedOut) {
+            val lockoutSec = AppLockManager.remainingLockoutSeconds(
+                lockoutUntilMs = outcome.lockoutUntilMs,
+                nowMs = nowMs,
+                lockoutUntilElapsedMs = outcome.lockoutUntilElapsedMs,
+                lockoutBootCount = outcome.lockoutBootCount,
+                currentBootCount = bootCount
+            )
+            "Too many failed attempts. Locked for ${lockoutSec}s."
+        } else {
+            "Incorrect PIN. ${outcome.remainingAttempts} attempt(s) left before lockout."
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            prefsRepo.update {
+                it.copy(
+                    appLockFailedAttempts = outcome.attempts,
+                    appLockLockoutUntilMs = outcome.lockoutUntilMs,
+                    appLockLockoutUntilElapsedMs = outcome.lockoutUntilElapsedMs,
+                    appLockLockoutBootCount = outcome.lockoutBootCount
+                )
+            }
+        }
+        PrivacyAuditLog.record(
+            "App Lock",
+            AuditRoute.BLOCKED_SENSITIVE_DATA,
+            if (outcome.isLockedOut) "Brute-force lockout activated." else "Failed PIN attempt."
+        )
     }
 
     fun refreshImeStatus() {
@@ -516,12 +1091,13 @@ class LipiStudioViewModel(application: Application) : AndroidViewModel(applicati
             database.clipboardDao().insert(
                 ClipboardItemEntity(
                     encryptedContent = encrypted,
-                    previewMasked = if (assessment.hasSensitiveData) assessment.maskedText else text.take(120),
+                    previewMasked = if (assessment.hasSensitiveData) "[Sensitive item redacted]" else text.take(120),
                     isSensitive = assessment.hasSensitiveData,
                     category = if (assessment.hasSensitiveData) "OTP/Masked" else "Text",
                     expiresAt = expiresAt
                 )
             )
+            database.clipboardDao().trimUnpinnedToLimit(100)
         }
     }
 
@@ -629,14 +1205,33 @@ class LipiStudioViewModel(application: Application) : AndroidViewModel(applicati
     fun saveLocalWallpaper(uri: Uri) {
         viewModelScope.launch(Dispatchers.IO) {
             val dest = File(appContext.filesDir, "sayan_wallpaper.jpg")
+            val tempFile = File(appContext.filesDir, "sayan_wallpaper.tmp")
+            val maxBytes = 10L * 1024L * 1024L
             val copied = runCatching {
-                appContext.contentResolver.openInputStream(uri)?.use { input ->
-                    FileOutputStream(dest).use { output ->
-                        input.copyTo(output)
+                val bmp = DocumentMediaLoader.loadBitmapFromUri(appContext, uri, maxDim = 1600)
+                if (bmp != null) {
+                    try {
+                        FileOutputStream(tempFile).use { output ->
+                            bmp.compress(Bitmap.CompressFormat.JPEG, 88, output)
+                        }
+                    } finally {
+                        bmp.recycle()
                     }
+                } else {
+                    return@runCatching false
                 }
-                dest.exists() && dest.length() > 0L
+                if (tempFile.exists() && tempFile.length() in 1L..maxBytes) {
+                    if (!tempFile.renameTo(dest)) {
+                        tempFile.copyTo(dest, overwrite = true)
+                        tempFile.delete()
+                    }
+                    dest.exists() && dest.length() > 0L
+                } else {
+                    tempFile.delete()
+                    false
+                }
             }.getOrDefault(false)
+            if (!copied) tempFile.delete()
 
             if (copied) {
                 prefsRepo.update { p ->
@@ -752,17 +1347,32 @@ class LipiStudioViewModel(application: Application) : AndroidViewModel(applicati
     fun onPickImage(uri: Uri) {
         viewModelScope.launch(Dispatchers.IO) {
             val bmp = DocumentMediaLoader.loadBitmapFromUri(appContext, uri)
+            val old = _selectedImage.value
             _selectedImage.value = bmp
+            if (old != null && old !== bmp && !old.isRecycled) {
+                runCatching { old.recycle() }
+            }
             if (bmp == null) {
                 _multimodalOutput.value = AiLabState.Error("Could not decode the selected image.")
             }
         }
     }
 
+    fun setCapturedImageBitmap(bitmap: Bitmap) {
+        val old = _selectedImage.value
+        _selectedImage.value = bitmap
+        if (old != null && old !== bitmap && !old.isRecycled) {
+            runCatching { old.recycle() }
+        }
+        _multimodalOutput.value = AiLabState.Idle
+    }
+
     fun onPickDocument(uri: Uri) {
         viewModelScope.launch(Dispatchers.IO) {
             val doc = DocumentMediaLoader.loadDocument(appContext, uri)
+            val oldPages = loadedDocBitmaps
             loadedDocBitmaps = doc.pageImages
+            oldPages.forEach { if (!it.isRecycled) runCatching { it.recycle() } }
             loadedDocText = doc.extractedText
             _loadedDocSummary.value = if (doc.pageImages.isEmpty() && doc.extractedText.isBlank()) {
                 "Could not extract content from ${doc.fileName}."
@@ -852,10 +1462,15 @@ class LipiStudioViewModel(application: Application) : AndroidViewModel(applicati
             database.knowledgeNoteDao().insert(
                 KnowledgeNoteEntity(title = title.trim(), encryptedBody = encrypted, tagsCsv = tags.trim())
             )
-            val (s, p, o) = LocalSemanticSearchEngine.extractTriple(body, "Knowledge")
-            database.memoryFactDao().insert(
-                MemoryFactEntity(category = "Knowledge", subject = s, predicate = p, objectValue = o)
-            )
+            // Never extract plaintext sensitive secrets (passwords/OTPs/cards/API keys/NIDs) into unencrypted memory_facts (DEF-004).
+            val privacyCheck = SensitiveDataDetector.inspect(body)
+            if (!privacyCheck.shouldBlockCloudUpload) {
+                val safeText = if (privacyCheck.hasSensitiveData) privacyCheck.maskedText else body
+                val (s, p, o) = LocalSemanticSearchEngine.extractTriple(safeText, "Knowledge")
+                database.memoryFactDao().insert(
+                    MemoryFactEntity(category = "Knowledge", subject = s, predicate = p, objectValue = o)
+                )
+            }
         }
     }
 
@@ -869,7 +1484,17 @@ class LipiStudioViewModel(application: Application) : AndroidViewModel(applicati
 
     fun addMemoryFact(statement: String, category: String) {
         if (statement.isBlank()) return
-        val (s, p, o) = LocalSemanticSearchEngine.extractTriple(statement, category)
+        val privacyCheck = SensitiveDataDetector.inspect(statement)
+        if (privacyCheck.shouldBlockCloudUpload) {
+            PrivacyAuditLog.record(
+                "Memory Vault",
+                AuditRoute.BLOCKED_SENSITIVE_DATA,
+                "Blocked storing high-risk secret in plaintext knowledge graph."
+            )
+            return
+        }
+        val safeText = if (privacyCheck.hasSensitiveData) privacyCheck.maskedText else statement
+        val (s, p, o) = LocalSemanticSearchEngine.extractTriple(safeText, category)
         viewModelScope.launch(Dispatchers.IO) {
             database.memoryFactDao().insert(
                 MemoryFactEntity(category = category, subject = s, predicate = p, objectValue = o)
@@ -957,7 +1582,7 @@ class LipiStudioViewModel(application: Application) : AndroidViewModel(applicati
                 WorkflowRuleEntity(
                     name = name.trim(),
                     triggerCommand = trigger.trim().ifBlank { "/custom" },
-                    stepsDescription = "Analyze -> RAG Context -> Gemini Synthesis -> Verify",
+                    stepsDescription = "Analyze -> RAG Context -> Sayan AI Synthesis -> Verify",
                     promptTemplate = template.trim()
                 )
             )
@@ -991,12 +1616,15 @@ class LipiStudioViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     fun updatePrefs(transform: (KeyboardPreferences) -> KeyboardPreferences) {
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
             prefsRepo.update { transform(it) }
         }
     }
 
     fun clearAllEncryptedUserData() {
+        universalVoiceEngine.deleteSessionHistory(id = null)
+        keyboardController.clearSmartReply()
+        com.example.core.multimodal.VoicePipelineLog.clear()
         viewModelScope.launch(Dispatchers.IO) {
             database.clipboardDao().clearAll()
             database.personalWordDao().clearLearnedStyleWords()
@@ -1022,12 +1650,53 @@ class LipiStudioViewModel(application: Application) : AndroidViewModel(applicati
         updatePrefs { it.copy(universalVoiceMode = mode) }
     }
 
+    private fun switchLanguageFromVoice(layout: KeyboardLayoutKind) {
+        activeAiJob?.cancel()
+        activeAiJob = null
+        val uvCur = universalVoiceEngine.state.value
+        if (uvCur.isMicActive || uvCur.isTranslatingChunk) {
+            universalVoiceEngine.pauseSession()
+        }
+        if (speechTts.isListening()) {
+            speechTts.cancelListening()
+            speechTts.resetVoiceState()
+        }
+        if (speechTts.isTtsSpeaking.value) {
+            speechTts.stopSpeaking()
+        }
+        val synced = _preferences.value.withLayoutSwitched(layout)
+        _preferences.value = synced
+        keyboardController.setLayout(layout, notifyHost = false)
+        universalVoiceEngine.syncPreferences(synced)
+        updatePrefs { it.withLayoutSwitched(layout) }
+    }
+
     fun setUvPreferredLanguage(code: String) {
-        updatePrefs { it.copy(uvPreferredLanguageCode = code) }
+        activeAiJob?.cancel()
+        activeAiJob = null
+        val uvCur = universalVoiceEngine.state.value
+        if (uvCur.isMicActive || uvCur.isTranslatingChunk) {
+            universalVoiceEngine.pauseSession()
+        }
+        if (speechTts.isListening()) {
+            speechTts.cancelListening()
+            speechTts.resetVoiceState()
+        }
+        if (speechTts.isTtsSpeaking.value) {
+            speechTts.stopSpeaking()
+        }
+        val synced = _preferences.value.withPreferredLanguage(code)
+        _preferences.value = synced
+        keyboardController.setLayout(synced.activeLayout, notifyHost = false)
+        universalVoiceEngine.syncPreferences(synced)
+        updatePrefs { it.withPreferredLanguage(code) }
     }
 
     fun setUvOtherLanguage(code: String) {
-        updatePrefs { it.copy(uvOtherLanguageCode = code) }
+        updatePrefs {
+            val nextPref = if (it.uvPreferredLanguageCode.equals(code, ignoreCase = true)) it.uvOtherLanguageCode else it.uvPreferredLanguageCode
+            it.copy(uvPreferredLanguageCode = nextPref, uvOtherLanguageCode = code)
+        }
     }
 
     fun toggleUvMyLanguage(code: String) {
@@ -1072,7 +1741,77 @@ class LipiStudioViewModel(application: Application) : AndroidViewModel(applicati
         if (!enabled) universalVoiceEngine.setBubbleExpanded(false)
     }
 
+    fun onSharedTextForSmartReply(rawText: String) {
+        val prefs = preferences.value
+        if (AppLockSession.isCurrentlyLocked(prefs.isAppLockConfigured())) return
+        val cappedText = rawText.trim().take(4_000)
+        val isPrivate = prefs.incognitoMode || prefs.operatingMode == UserOperatingMode.PRIVATE
+        when (val decision = SensitiveDataDetector.evaluateSmartReplyClipboard(
+            rawText = cappedText,
+            isPasswordField = keyboardController.state.value.isPasswordProtected,
+            isIncognitoOrPrivate = isPrivate,
+            isMarkedSensitiveByOs = false,
+            autoBlockSensitiveData = prefs.autoBlockSensitiveData
+        )) {
+            is ClipboardPrivacyDecision.Allowed -> {
+                keyboardController.setSmartReplySourceText(decision.text, resetEmailMode = true)
+                keyboardController.setShowSmartReplyTab(true)
+                viewModelScope.launch {
+                    prefsRepo.setPendingSharedSmartReplyText(decision.text)
+                }
+                _openAiLabTrigger.value = _openAiLabTrigger.value + 1
+            }
+            is ClipboardPrivacyDecision.Blocked -> {
+                keyboardController.showInlineStatus(decision.reason)
+                PrivacyAuditLog.record(
+                    "Shared Smart Reply",
+                    if (isPrivate) AuditRoute.BLOCKED_INCOGNITO else AuditRoute.BLOCKED_SENSITIVE_DATA,
+                    decision.reason
+                )
+            }
+            ClipboardPrivacyDecision.Empty -> Unit
+        }
+    }
+
+    fun readClipboardForSmartReply(): String? {
+        val prefs = preferences.value
+        val cm = appContext.getSystemService(android.content.ClipboardManager::class.java)
+        val clip = cm?.primaryClip ?: return null
+        if (clip.itemCount <= 0) return null
+        val markedSensitive = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+            clip.description?.extras?.getBoolean(android.content.ClipDescription.EXTRA_IS_SENSITIVE, false) == true
+        } else {
+            false
+        }
+        val raw = runCatching { clip.getItemAt(0)?.coerceToText(appContext)?.toString() }.getOrNull()
+        val isPrivate = prefs.incognitoMode || prefs.operatingMode == UserOperatingMode.PRIVATE
+        return when (val decision = SensitiveDataDetector.evaluateSmartReplyClipboard(
+            rawText = raw,
+            isPasswordField = keyboardController.state.value.isPasswordProtected,
+            isIncognitoOrPrivate = isPrivate,
+            isMarkedSensitiveByOs = markedSensitive,
+            autoBlockSensitiveData = prefs.autoBlockSensitiveData
+        )) {
+            is ClipboardPrivacyDecision.Allowed -> decision.text
+            is ClipboardPrivacyDecision.Blocked -> {
+                keyboardController.showInlineStatus(decision.reason)
+                PrivacyAuditLog.record(
+                    "Smart Reply Clipboard",
+                    if (isPrivate) AuditRoute.BLOCKED_INCOGNITO else AuditRoute.BLOCKED_SENSITIVE_DATA,
+                    decision.reason
+                )
+                null
+            }
+            ClipboardPrivacyDecision.Empty -> null
+        }
+    }
+
     override fun onCleared() {
+        val img = _selectedImage.value
+        _selectedImage.value = null
+        if (img != null && !img.isRecycled) runCatching { img.recycle() }
+        loadedDocBitmaps.forEach { if (!it.isRecycled) runCatching { it.recycle() } }
+        loadedDocBitmaps = emptyList()
         universalVoiceEngine.release()
         speechTts.release()
         super.onCleared()

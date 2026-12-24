@@ -143,6 +143,8 @@ object BanglishTransliterator {
         "choto" to "ছোট",
         "chhoto" to "ছোট",
         "koto" to "কত",
+        "du:kho" to "দুঃখ",
+        "ni:shwas" to "নিঃশ্বাস",
         "joto" to "যত",
         "moto" to "মত",
         "hoto" to "হত",
@@ -178,7 +180,14 @@ object BanglishTransliterator {
         "kno" to "কেন",
         "vlo" to "ভালো",
         "sobai" to "সবাই",
-        "shobai" to "সবাই"
+        "shobai" to "সবাই",
+        "korte" to "করতে",
+        "kortam" to "করতাম",
+        "kortei" to "করতেই",
+        "porte" to "পড়তে",
+        "morte" to "মরতে",
+        "sotyo" to "সত্য",
+        "bishwo" to "বিশ্ব"
     )
 
     private val consonants = listOf(
@@ -228,7 +237,20 @@ object BanglishTransliterator {
         "submit", "review", "yesterday", "document", "image", "camera",
         "video", "audio", "movie", "speaker", "subtitle", "translate",
         "translation", "language", "voice", "bluetooth", "settings",
-        "privacy", "security", "password", "calculator", "clipboard"
+        "privacy", "security", "password", "calculator", "clipboard",
+        "go", "will", "my", "in", "on", "you", "this", "that", "note",
+        "have", "has", "had", "do", "does", "did", "can", "could", "would", "should",
+        "be", "been", "it", "we", "he", "she", "they", "me", "us", "him", "her", "them",
+        "not", "if", "so", "at", "by", "of", "from", "as", "all", "new", "now",
+        "get", "make", "know", "like", "time", "just", "more", "only", "very", "also",
+        "after", "before", "need", "want", "help", "see", "use", "come", "take", "give",
+        "look", "day", "year", "dr", "mr", "mrs", "ms", "etc", "vs"
+    )
+
+    private val abbreviationRegex = Regex("""^(?:dr|mr|mrs|ms|prof|st|jr|sr|etc|vs|e\.g|i\.e)\.$""", RegexOption.IGNORE_CASE)
+    private val conjunctSeconds = setOf(
+        "r", "l", "t", "d", "k", "p", "m", "n", "s", "b", "g", "j",
+        "T", "D", "N", "sh", "Sh", "th", "dh", "kh", "gh", "ph", "bh"
     )
 
     private val acronymRegex = Regex("^[A-Z]{2,6}$")
@@ -266,22 +288,22 @@ object BanglishTransliterator {
                 prevWasConsonant = false
                 continue
             }
-            if (!ch.isLetter()) {
-                sb.append(ch)
-                idx++
-                prevWasConsonant = false
-                continue
-            }
-
-            // Special nasal / visarga markers
+            // Special nasal / visarga markers (MUST run before !ch.isLetter(), otherwise unreachable dead keys)
             if (ch == '^') {
                 sb.append('ঁ')
                 idx++
                 prevWasConsonant = false
                 continue
             }
-            if (ch == ':' && prevWasConsonant) {
+            if (ch == ':' && sb.isNotEmpty() && (prevWasConsonant || sb.last() in '\u0985'..'\u09CD')) {
                 sb.append('ঃ')
+                idx++
+                prevWasConsonant = false
+                continue
+            }
+
+            if (!ch.isLetter()) {
+                sb.append(ch)
                 idx++
                 prevWasConsonant = false
                 continue
@@ -297,12 +319,25 @@ object BanglishTransliterator {
             if (matchedConsonant != null) {
                 val (roman, bangla) = matchedConsonant
                 // Check for conjuncts (consonant immediately following consonant without vowel)
-                if (prevWasConsonant && roman != "y" && roman != "w") {
-                    // Add hasanta for typical conjunct pairs if not final
-                    if (idx + roman.length < trimmed.length && sb.isNotEmpty()) {
-                        val lastChar = sb.last()
-                        if (lastChar in '\u0995'..'\u09B9' && roman in setOf("r", "l", "t", "d", "k", "p", "m", "n", "s")) {
-                            sb.append('্')
+                if (prevWasConsonant && sb.isNotEmpty()) {
+                    val lastChar = sb.last()
+                    if (lastChar in '\u0995'..'\u09B9') {
+                        when {
+                            roman == "y" -> {
+                                sb.append('্').append('য')
+                                idx += roman.length
+                                prevWasConsonant = true
+                                continue
+                            }
+                            roman == "w" -> {
+                                sb.append('্').append('ব')
+                                idx += roman.length
+                                prevWasConsonant = true
+                                continue
+                            }
+                            idx + roman.length < trimmed.length && roman in conjunctSeconds -> {
+                                sb.append('্')
+                            }
                         }
                     }
                 }
@@ -322,13 +357,7 @@ object BanglishTransliterator {
 
             if (matchedVowel != null) {
                 val (roman, bangla) = matchedVowel
-                // Inherent 'o' after consonant doesn't add 'ো' unless explicit 'o' or 'O'
-                if (!(prevWasConsonant && roman == "o" && idx + 1 == trimmed.length)) {
-                    sb.append(bangla)
-                } else if (prevWasConsonant && roman == "o") {
-                    // Keep natural inherent vowel or explicit o-kar when helpful
-                    sb.append(bangla)
-                }
+                sb.append(bangla)
                 idx += roman.length
                 prevWasConsonant = false
                 continue
@@ -356,6 +385,7 @@ object BanglishTransliterator {
             if (chunk.isBlank() ||
                 urlOrEmailRegex.matches(chunk) ||
                 ipOrTechTokenRegex.matches(chunk) ||
+                abbreviationRegex.matches(chunk) ||
                 '/' in chunk ||
                 '\\' in chunk ||
                 '_' in chunk
@@ -367,13 +397,31 @@ object BanglishTransliterator {
             for (match in subTokens) {
                 val token = match.value
                 if (token.first().isLetter()) {
+                    val trimmedColon = token.trimEnd(':')
+                    val trailingColons = token.substring(trimmedColon.length)
+                    val colonIdx = token.indexOf(':')
+                    val beforeFirstColon = if (colonIdx > 0) token.substring(0, colonIdx) else ""
+                    val afterFirstColon = if (colonIdx in 1 until token.lastIndex) token.substring(colonIdx + 1) else ""
                     if (preserveEnglishWords && isLikelyEnglishWord(token)) {
                         out.append(token)
+                    } else if (preserveEnglishWords && trailingColons.isNotEmpty() && isLikelyEnglishWord(trimmedColon)) {
+                        out.append(trimmedColon).append(trailingColons)
+                    } else if (preserveEnglishWords &&
+                        beforeFirstColon.isNotEmpty() &&
+                        afterFirstColon.isNotEmpty() &&
+                        isLikelyEnglishWord(beforeFirstColon) &&
+                        !afterFirstColon.contains(':')
+                    ) {
+                        out.append(beforeFirstColon).append(':').append(
+                            if (isLikelyEnglishWord(afterFirstColon)) afterFirstColon else transliterateWord(afterFirstColon)
+                        )
                     } else {
                         out.append(transliterateWord(token))
                     }
                 } else if (token.any { it.isDigit() } && '.' in token) {
                     out.append(token) // Preserve decimals like 3.14 cleanly
+                } else if (token == "." && out.isNotEmpty() && out.last() in '\u0980'..'\u09FF') {
+                    out.append('।')
                 } else {
                     out.append(token)
                 }
@@ -394,10 +442,12 @@ object BanglishTransliterator {
         "প" to "p", "ফ" to "ph", "ব" to "b", "ভ" to "bh", "ম" to "m",
         "য" to "j", "র" to "r", "ল" to "l", "শ" to "sh", "ষ" to "sh",
         "স" to "s", "হ" to "h", "ড়" to "r", "ঢ়" to "rh", "য়" to "y",
+        "\u09DC" to "r", "\u09DD" to "rh", "\u09DF" to "y",
         "ৎ" to "t", "ং" to "ng", "ঃ" to "h", "ঁ" to "", "্" to "",
         "০" to "0", "১" to "1", "২" to "2", "৩" to "3", "৪" to "4",
         "৫" to "5", "৬" to "6", "৭" to "7", "৮" to "8", "৯" to "9",
-        "।" to "."
+        "।" to ".",
+        "ৗ" to "ou"
     )
 
     fun toBanglish(banglaText: String): String {
@@ -405,8 +455,26 @@ object BanglishTransliterator {
         val sb = StringBuilder()
         var i = 0
         while (i < banglaText.length) {
+            if (i + 3 <= banglaText.length) {
+                val threeChar = banglaText.substring(i, i + 3)
+                val threeMapped = when (threeChar) {
+                    "ক্ষ" -> "ksh"
+                    "জ্ঞ" -> "gy"
+                    else -> null
+                }
+                if (threeMapped != null) {
+                    sb.append(threeMapped)
+                    i += 3
+                    continue
+                }
+            }
             val twoChar = if (i + 2 <= banglaText.length) banglaText.substring(i, i + 2) else ""
-            val twoMapped = if (twoChar.isNotEmpty()) reverseMap[twoChar] else null
+            val twoMapped = when (twoChar) {
+                "্য" -> "y"
+                "্র" -> "r"
+                "্ব" -> "w"
+                else -> if (twoChar.isNotEmpty()) reverseMap[twoChar] else null
+            }
             if (twoMapped != null) {
                 sb.append(twoMapped)
                 i += 2

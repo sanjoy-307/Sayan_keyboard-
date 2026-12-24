@@ -15,6 +15,10 @@
 
 # Keep Firebase AI Logic & App Check serialization / reflection classes
 -keepclassmembers class com.example.core.ai.** { *; }
+-keepclassmembers class com.example.core.universalvoice.** { *; }
+-keepclassmembers class com.example.core.language.** { *; }
+-keepclassmembers class com.example.core.security.** { *; }
+-keepclassmembers class com.example.core.platform.** { *; }
 -keep class com.google.firebase.ai.** { *; }
 -keep class com.google.firebase.appcheck.** { *; }
 

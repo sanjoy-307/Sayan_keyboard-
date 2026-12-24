@@ -145,7 +145,9 @@ fun UniversalVoiceImePanel(
                             append(uvState.status.badgeDot)
                             append(' ')
                             append(uvState.status.label)
-                            if (uvState.isAutoLoopActive) append(" • AUTO")
+                            if (uvState.isAutoLoopActive && (uvState.isMicActive || uvState.isTranslatingChunk || uvState.status == UniversalVoiceStatus.TRANSLATING)) {
+                                append(" • AUTO ACTIVE")
+                            }
                         },
                         color = palette.textPrimary,
                         fontSize = 10.sp,
@@ -161,6 +163,34 @@ fun UniversalVoiceImePanel(
                 modifier = Modifier.testTag("uv_close_btn")
             ) {
                 Icon(Icons.Default.Close, contentDescription = "Close Universal Voice", tint = palette.textPrimary, modifier = Modifier.size(18.dp))
+            }
+        }
+
+        // Choose Voice Mode — ALWAYS visible in BOTH AUTO and MANUAL!
+        Text("Choose Voice Mode", color = palette.textMuted, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            UniversalVoiceScenario.primaryModes.forEach { scenario ->
+                FilterChip(
+                    selected = uvState.scenario == scenario ||
+                        (scenario == UniversalVoiceScenario.MOVIE && uvState.scenario == UniversalVoiceScenario.MOVIE_VIDEO),
+                    onClick = {
+                        onFeedback()
+                        engine.selectScenario(
+                            scenario = scenario,
+                            hostPackageName = controller.state.value.hostPackageName,
+                            isPasswordProtected = controller.state.value.isPasswordProtected,
+                            hasMicPermission = hasMicPermission
+                        )
+                    },
+                    colors = chipColors,
+                    label = { Text("${scenario.emoji} ${scenario.label}", fontSize = 11.sp) },
+                    modifier = Modifier.testTag("uv_scenario_${scenario.name.lowercase()}")
+                )
             }
         }
 
@@ -209,8 +239,159 @@ fun UniversalVoiceImePanel(
             }
         }
 
-        if (uvState.mode == UniversalVoiceMode.AUTO) {
-            // AUTO MODE: Preferred language + toggles + voice profile
+        val isAutoMode = uvState.mode == UniversalVoiceMode.AUTO
+
+        if (isAutoMode) {
+            // AUTO MODE: Compact status + live language pair/swap + Movie output controls so users never get stuck with hidden language state
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(palette.keyBg)
+                    .padding(horizontal = 8.dp, vertical = 5.dp)
+                    .testTag("uv_auto_minimal_bar"),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Text(
+                    text = uvState.capability.level.badge,
+                    color = palette.accent,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Bold
+                )
+                Text(
+                    text = "${uvState.preferredLanguage.flag} ${uvState.preferredLanguage.displayName} ↔ ${uvState.otherLanguage.flag} ${uvState.otherLanguage.displayName} • ${uvState.statusMessage}",
+                    color = palette.textPrimary,
+                    fontSize = 10.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                val fromLang = if (uvState.activeDirection == ConversationDirection.USER_TO_OTHER) uvState.preferredLanguage else uvState.otherLanguage
+                val toLang = if (uvState.activeDirection == ConversationDirection.USER_TO_OTHER) uvState.otherLanguage else uvState.preferredLanguage
+                FilterChip(
+                    selected = false,
+                    onClick = {
+                        onFeedback()
+                        val nextDir = if (uvState.activeDirection == ConversationDirection.USER_TO_OTHER) {
+                            ConversationDirection.OTHER_TO_USER
+                        } else {
+                            ConversationDirection.USER_TO_OTHER
+                        }
+                        engine.setDirection(nextDir)
+                    },
+                    colors = chipColors,
+                    label = { Text("⇄ ${fromLang.flag}→${toLang.flag}", fontSize = 10.sp, fontWeight = FontWeight.SemiBold) },
+                    modifier = Modifier.testTag("uv_auto_swap_btn")
+                )
+                myLangCodes.forEach { code ->
+                    val lang = UniversalVoiceLanguages.byCode(code)
+                    FilterChip(
+                        selected = preferences.uvPreferredLanguageCode == lang.code,
+                        onClick = {
+                            onFeedback()
+                            onUpdatePrefs { it.withPreferredLanguage(lang.code) }
+                        },
+                        colors = chipColors,
+                        label = { Text("${lang.flag} ${lang.displayName}", fontSize = 10.sp) },
+                        modifier = Modifier.testTag("uv_auto_pref_lang_${lang.code}")
+                    )
+                }
+            }
+            if (uvState.scenario.isMediaScenario()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    MovieOutputMode.entries.forEach { out ->
+                        FilterChip(
+                            selected = preferences.uvMovieOutputMode == out,
+                            onClick = { onUpdatePrefs { it.copy(uvMovieOutputMode = out) } },
+                            colors = chipColors,
+                            label = { Text(out.label, fontSize = 10.sp) }
+                        )
+                    }
+                }
+            }
+        } else {
+            // MANUAL MODE: Full step-by-step control cockpit inside Sayan Keyboard
+            Surface(
+                color = palette.keyBg,
+                shape = RoundedCornerShape(8.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("uv_manual_full_cockpit")
+            ) {
+                Column(modifier = Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(uvState.capability.level.badge, color = palette.accent, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                    Text(uvState.capability.headline, color = palette.textPrimary, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                    Text(uvState.capability.recommendedAlternative, color = palette.textMuted, fontSize = 10.sp)
+                }
+            }
+
+            if (uvState.scenario.isMediaScenario()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    MovieOutputMode.entries.forEach { out ->
+                        FilterChip(
+                            selected = preferences.uvMovieOutputMode == out,
+                            onClick = { onUpdatePrefs { it.copy(uvMovieOutputMode = out) } },
+                            colors = chipColors,
+                            label = { Text(out.label, fontSize = 10.sp) }
+                        )
+                    }
+                }
+            }
+
+            if (uvState.scenario == UniversalVoiceScenario.MEETING) {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        OutlinedButton(
+                            onClick = { engine.rotateNextSpeaker() },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                            modifier = Modifier.minimumInteractiveComponentSize()
+                        ) {
+                            Text("Speaker: ${uvState.activeSpeakerLabel}", color = palette.textPrimary, fontSize = 10.sp)
+                        }
+                        OutlinedButton(
+                            onClick = { engine.generateMeetingSummaryNow() },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                            modifier = Modifier.minimumInteractiveComponentSize()
+                        ) {
+                            Text("AI Summary", color = palette.accent, fontSize = 10.sp)
+                        }
+                    }
+                    OutlinedTextField(
+                        value = uvState.meetingNotes,
+                        onValueChange = { engine.updateMeetingNotes(it) },
+                        placeholder = { Text("Meeting notes (saved with summary)…", color = palette.textMuted, fontSize = 10.sp) },
+                        maxLines = 2,
+                        colors = fieldColors,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("uv_meeting_notes_input")
+                    )
+                }
+            }
+
             Text("My Preferred Language", color = palette.textMuted, fontSize = 10.sp, fontWeight = FontWeight.Medium)
             Row(
                 modifier = Modifier
@@ -224,11 +405,35 @@ fun UniversalVoiceImePanel(
                         selected = preferences.uvPreferredLanguageCode == lang.code,
                         onClick = {
                             onFeedback()
-                            onUpdatePrefs { it.copy(uvPreferredLanguageCode = lang.code) }
+                            onUpdatePrefs { it.withPreferredLanguage(lang.code) }
                         },
                         colors = chipColors,
                         label = { Text("${lang.flag} ${lang.nativeName}", fontSize = 11.sp) },
                         modifier = Modifier.testTag("uv_pref_lang_${lang.code}")
+                    )
+                }
+            }
+
+            Text("Target / Partner Language", color = palette.textMuted, fontSize = 10.sp, fontWeight = FontWeight.Medium)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                UniversalVoiceLanguages.all.forEach { lang ->
+                    FilterChip(
+                        selected = preferences.uvOtherLanguageCode == lang.code,
+                        onClick = {
+                            onFeedback()
+                            onUpdatePrefs {
+                                val nextPref = if (it.uvPreferredLanguageCode == lang.code) it.uvOtherLanguageCode else it.uvPreferredLanguageCode
+                                it.copy(uvPreferredLanguageCode = nextPref, uvOtherLanguageCode = lang.code)
+                            }
+                        },
+                        colors = chipColors,
+                        label = { Text("${lang.flag} ${lang.displayName}", fontSize = 11.sp) },
+                        modifier = Modifier.testTag("uv_other_lang_${lang.code}")
                     )
                 }
             }
@@ -293,113 +498,34 @@ fun UniversalVoiceImePanel(
                     )
                 }
             }
-        } else {
-            // MANUAL MODE: 9 Scenario Cards + Honest Capability Notice
+
+            // Two-way direction bar (Manual cockpit)
             Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                UniversalVoiceScenario.entries.forEach { scenario ->
-                    FilterChip(
-                        selected = uvState.scenario == scenario,
-                        onClick = {
-                            onFeedback()
-                            engine.selectScenario(
-                                scenario = scenario,
-                                hostPackageName = controller.state.value.hostPackageName,
-                                isPasswordProtected = controller.state.value.isPasswordProtected,
-                                hasMicPermission = hasMicPermission
-                            )
-                        },
-                        colors = chipColors,
-                        label = { Text("${scenario.emoji} ${scenario.label}", fontSize = 11.sp) },
-                        modifier = Modifier.testTag("uv_scenario_${scenario.name.lowercase()}")
-                    )
-                }
-            }
-
-            Surface(
-                color = palette.keyBg,
-                shape = RoundedCornerShape(8.dp),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(modifier = Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Text(uvState.capability.level.badge, color = palette.accent, fontSize = 10.sp, fontWeight = FontWeight.Bold)
-                    Text(uvState.capability.headline, color = palette.textPrimary, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
-                    Text(uvState.capability.recommendedAlternative, color = palette.textMuted, fontSize = 10.sp)
-                }
-            }
-
-            if (uvState.scenario == UniversalVoiceScenario.MOVIE_VIDEO) {
-                Row(
+                val fromLang = if (uvState.activeDirection == ConversationDirection.USER_TO_OTHER) uvState.preferredLanguage else uvState.otherLanguage
+                val toLang = if (uvState.activeDirection == ConversationDirection.USER_TO_OTHER) uvState.otherLanguage else uvState.preferredLanguage
+                OutlinedButton(
+                    onClick = {
+                        onFeedback()
+                        val nextDir = if (uvState.activeDirection == ConversationDirection.USER_TO_OTHER) {
+                            ConversationDirection.OTHER_TO_USER
+                        } else {
+                            ConversationDirection.USER_TO_OTHER
+                        }
+                        engine.setDirection(nextDir)
+                    },
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
                     modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        .minimumInteractiveComponentSize()
+                        .testTag("uv_swap_direction_btn")
                 ) {
-                    MovieOutputMode.entries.forEach { out ->
-                        FilterChip(
-                            selected = preferences.uvMovieOutputMode == out,
-                            onClick = { onUpdatePrefs { it.copy(uvMovieOutputMode = out) } },
-                            colors = chipColors,
-                            label = { Text(out.label, fontSize = 10.sp) }
-                        )
-                    }
+                    Icon(Icons.Default.SwapHoriz, contentDescription = "Swap direction", tint = palette.accent, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("${fromLang.flag} ${fromLang.displayName} → ${toLang.flag} ${toLang.displayName}", color = palette.textPrimary, fontSize = 11.sp)
                 }
-            }
-
-            if (uvState.scenario == UniversalVoiceScenario.MEETING) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    OutlinedButton(
-                        onClick = { engine.rotateNextSpeaker() },
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                        modifier = Modifier.minimumInteractiveComponentSize()
-                    ) {
-                        Text("Speaker: ${uvState.activeSpeakerLabel}", color = palette.textPrimary, fontSize = 10.sp)
-                    }
-                    OutlinedButton(
-                        onClick = { engine.generateMeetingSummaryNow() },
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                        modifier = Modifier.minimumInteractiveComponentSize()
-                    ) {
-                        Text("Summary", color = palette.accent, fontSize = 10.sp)
-                    }
-                }
-            }
-        }
-
-        // Two-way direction bar
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            val fromLang = if (uvState.activeDirection == ConversationDirection.USER_TO_OTHER) uvState.preferredLanguage else uvState.otherLanguage
-            val toLang = if (uvState.activeDirection == ConversationDirection.USER_TO_OTHER) uvState.otherLanguage else uvState.preferredLanguage
-            OutlinedButton(
-                onClick = {
-                    onFeedback()
-                    val nextDir = if (uvState.activeDirection == ConversationDirection.USER_TO_OTHER) {
-                        ConversationDirection.OTHER_TO_USER
-                    } else {
-                        ConversationDirection.USER_TO_OTHER
-                    }
-                    engine.setDirection(nextDir)
-                },
-                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                modifier = Modifier
-                    .minimumInteractiveComponentSize()
-                    .testTag("uv_swap_direction_btn")
-            ) {
-                Icon(Icons.Default.SwapHoriz, contentDescription = "Swap direction", tint = palette.accent, modifier = Modifier.size(16.dp))
-                Spacer(Modifier.width(4.dp))
-                Text("${fromLang.flag} ${fromLang.displayName} → ${toLang.flag} ${toLang.displayName}", color = palette.textPrimary, fontSize = 11.sp)
             }
         }
 
@@ -460,26 +586,37 @@ fun UniversalVoiceImePanel(
                 ) {
                     Icon(Icons.Default.Mic, contentDescription = "Start listening", tint = palette.onAccent, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(4.dp))
-                    Text(if (uvState.mode == UniversalVoiceMode.AUTO) "Start Auto" else "Start", color = palette.onAccent, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                    Text(
+                        text = when {
+                            uvState.scenario == UniversalVoiceScenario.MEETING -> "Start Meeting"
+                            isAutoMode -> "Start Auto"
+                            else -> "Start Manual"
+                        },
+                        color = palette.onAccent,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold
+                    )
                 }
             }
-            OutlinedButton(
-                onClick = {
-                    onFeedback()
-                    onRequestMicStart(true)
-                },
-                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
-                modifier = Modifier
-                    .weight(1.2f)
-                    .testTag("uv_speak_insert_btn")
-            ) {
-                Icon(Icons.Default.GraphicEq, contentDescription = "Speak Translate Insert", tint = palette.accent, modifier = Modifier.size(14.dp))
-                Spacer(Modifier.width(4.dp))
-                Text("Speak → Insert", color = palette.textPrimary, fontSize = 10.sp, maxLines = 1)
+            if (!controller.state.value.isPasswordProtected) {
+                OutlinedButton(
+                    onClick = {
+                        onFeedback()
+                        onRequestMicStart(true)
+                    },
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                    modifier = Modifier
+                        .weight(1.2f)
+                        .testTag("uv_speak_insert_btn")
+                ) {
+                    Icon(Icons.Default.GraphicEq, contentDescription = "Speak Translate Insert", tint = palette.accent, modifier = Modifier.size(14.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Speak → Insert", color = palette.textPrimary, fontSize = 10.sp, maxLines = 1)
+                }
             }
         }
 
-        // Secondary Session Controls: Pause, Clear, End Session
+        // Secondary Session Controls: Pause, Clear, End Session, Emergency Stop
         if (uvState.isSessionActive || uvState.isMicActive || uvState.isPaused || uvState.segments.isNotEmpty() || uvState.lastTranslatedText.isNotBlank()) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -503,18 +640,20 @@ fun UniversalVoiceImePanel(
                         Text("Pause", color = palette.textPrimary, fontSize = 10.sp)
                     }
                 }
-                OutlinedButton(
-                    onClick = {
-                        onFeedback()
-                        engine.clearTranscript()
-                    },
-                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                    modifier = Modifier
-                        .weight(1f)
-                        .minimumInteractiveComponentSize()
-                        .testTag("uv_clear_btn")
-                ) {
-                    Text("Clear", color = palette.textPrimary, fontSize = 10.sp)
+                if (!isAutoMode) {
+                    OutlinedButton(
+                        onClick = {
+                            onFeedback()
+                            engine.clearTranscript()
+                        },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .minimumInteractiveComponentSize()
+                            .testTag("uv_clear_btn")
+                    ) {
+                        Text("Clear", color = palette.textPrimary, fontSize = 10.sp)
+                    }
                 }
                 OutlinedButton(
                     onClick = {
@@ -530,42 +669,62 @@ fun UniversalVoiceImePanel(
                     Text("End Session", color = palette.accent, fontSize = 10.sp, maxLines = 1)
                 }
             }
+            if (uvState.isMicActive || uvState.isAutoLoopActive || uvState.isTranslatingChunk || uvState.isGeneratingSummary) {
+                Button(
+                    onClick = {
+                        onFeedback()
+                        engine.emergencyStopAll()
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = androidx.compose.ui.graphics.Color(0xFFDC2626)),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .minimumInteractiveComponentSize()
+                        .testTag("uv_emergency_stop_btn")
+                ) {
+                    Icon(Icons.Default.Stop, contentDescription = "Emergency Stop", tint = androidx.compose.ui.graphics.Color.White, modifier = Modifier.size(15.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Emergency Stop (Mic + Speech)", color = androidx.compose.ui.graphics.Color.White, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                }
+            }
         }
 
-        // Typed / Subtitle Quick Translate Bar
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-            OutlinedTextField(
-                value = quickInput,
-                onValueChange = { quickInput = it },
-                placeholder = { Text("Type text or translate draft…", color = palette.textMuted, fontSize = 11.sp) },
-                singleLine = true,
-                colors = fieldColors,
-                modifier = Modifier
-                    .weight(1f)
-                    .testTag("uv_quick_input")
-            )
-            Button(
-                onClick = {
-                    onFeedback()
-                    val text = quickInput.trim().ifBlank { controller.currentDraftText() }
-                    engine.translateUtterance(
-                        rawText = text,
-                        speakResult = true,
-                        isPasswordProtected = controller.state.value.isPasswordProtected,
-                        insertIntoField = false,
-                        hostEpoch = controller.currentHostAttachEpoch()
-                    )
-                    quickInput = ""
-                },
-                colors = ButtonDefaults.buttonColors(containerColor = palette.accent),
-                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
-                modifier = Modifier.testTag("uv_translate_btn")
+        // Typed / Subtitle Quick Translate Bar (Manual cockpit only)
+        if (!isAutoMode) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                Icon(Icons.Default.Translate, contentDescription = "Translate", tint = palette.onAccent, modifier = Modifier.size(16.dp))
+                OutlinedTextField(
+                    value = quickInput,
+                    onValueChange = { quickInput = it },
+                    placeholder = { Text("Type text or translate draft…", color = palette.textMuted, fontSize = 11.sp) },
+                    singleLine = true,
+                    colors = fieldColors,
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("uv_quick_input")
+                )
+                Button(
+                    onClick = {
+                        onFeedback()
+                        val text = quickInput.trim().ifBlank { controller.currentDraftText() }
+                        engine.translateUtterance(
+                            rawText = text,
+                            speakResult = true,
+                            isPasswordProtected = controller.state.value.isPasswordProtected,
+                            insertIntoField = false,
+                            hostEpoch = controller.currentHostAttachEpoch()
+                        )
+                        quickInput = ""
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = palette.accent),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                    modifier = Modifier.testTag("uv_translate_btn")
+                ) {
+                    Icon(Icons.Default.Translate, contentDescription = "Translate", tint = palette.onAccent, modifier = Modifier.size(16.dp))
+                }
             }
         }
 
@@ -607,9 +766,7 @@ fun UniversalVoiceImePanel(
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis
                     )
-                    val targetRtl = if (uvState.activeDirection == ConversationDirection.USER_TO_OTHER) {
-                        uvState.otherLanguage.isRtl
-                    } else uvState.preferredLanguage.isRtl
+                    val targetRtl = uvState.activeTargetLanguage.isRtl
                     CompositionLocalProvider(
                         LocalLayoutDirection provides if (targetRtl) LayoutDirection.Rtl else LayoutDirection.Ltr
                     ) {

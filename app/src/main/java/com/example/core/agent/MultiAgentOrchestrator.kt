@@ -16,7 +16,7 @@ import com.example.data.local.KnowledgeNoteEntity
 import com.example.data.local.MemoryFactEntity
 import com.example.data.local.PluginExtensionEntity
 import com.example.data.local.WorkflowRuleEntity
-import kotlinx.coroutines.flow.last
+import kotlinx.coroutines.flow.lastOrNull
 
 data class AgentStepTrace(
     val agentName: String,
@@ -111,7 +111,9 @@ class MultiAgentOrchestrator(
             val wfPrompt = buildString {
                 appendLine("Execute workflow '${matchedWorkflow.name}'.")
                 appendLine("Pipeline steps: ${matchedWorkflow.stepsDescription}")
-                appendLine("Instruction: ${matchedWorkflow.promptTemplate}")
+                if (payload.isBlank() || !payload.startsWith(matchedWorkflow.promptTemplate.trim(), ignoreCase = true)) {
+                    appendLine("Instruction: ${matchedWorkflow.promptTemplate}")
+                }
                 if (wfContext.isNotBlank()) {
                     appendLine("User Context:")
                     appendLine(wfContext)
@@ -124,15 +126,16 @@ class MultiAgentOrchestrator(
                 prompt = wfPrompt,
                 userContentToInspect = payload.ifBlank { trimmed },
                 guard = guard
-            ).last()
+            ).lastOrNull()
             return when (finalEvent) {
                 is AiStreamEvent.Completed -> {
                     traces.add(AgentStepTrace("VerifierAgent", "WorkflowSynthesis", finalEvent.routeUsed.modelId))
-                    AgentExecutionReport(finalEvent.text, finalEvent.routeUsed, "WORKFLOW_GEMINI", traces)
+                    AgentExecutionReport(finalEvent.text, finalEvent.routeUsed, "WORKFLOW_AI", traces)
                 }
                 is AiStreamEvent.Blocked -> AgentExecutionReport(finalEvent.reason, ModelRoute.ON_DEVICE_FAST, "PRIVACY_BLOCKED", traces)
                 is AiStreamEvent.Error -> AgentExecutionReport("AI Error: ${finalEvent.message}", ModelRoute.ON_DEVICE_FAST, "ERROR", traces)
                 is AiStreamEvent.Partial -> AgentExecutionReport(finalEvent.accumulated, finalEvent.routeUsed, "PARTIAL", traces)
+                null -> AgentExecutionReport("AI stream produced no output.", ModelRoute.ON_DEVICE_FAST, "EMPTY_RESPONSE", traces)
             }
         }
 
@@ -211,7 +214,7 @@ class MultiAgentOrchestrator(
                 prompt = prompt,
                 userContentToInspect = payload,
                 guard = guard
-            ).last()
+            ).lastOrNull()
             return when (finalEvent) {
                 is AiStreamEvent.Completed -> {
                     traces.add(AgentStepTrace("TranslatorAgent", "GeminiTranslation", finalEvent.routeUsed.modelId))
@@ -220,6 +223,7 @@ class MultiAgentOrchestrator(
                 is AiStreamEvent.Blocked -> AgentExecutionReport(finalEvent.reason, ModelRoute.ON_DEVICE_FAST, "PRIVACY_BLOCKED", traces)
                 is AiStreamEvent.Error -> AgentExecutionReport("AI Error: ${finalEvent.message}", ModelRoute.ON_DEVICE_FAST, "ERROR", traces)
                 is AiStreamEvent.Partial -> AgentExecutionReport(finalEvent.accumulated, finalEvent.routeUsed, "PARTIAL", traces)
+                null -> AgentExecutionReport("Translation stream produced no output.", ModelRoute.ON_DEVICE_FAST, "EMPTY_RESPONSE", traces)
             }
         }
 
@@ -236,11 +240,17 @@ class MultiAgentOrchestrator(
                 val hits = LocalSemanticSearchEngine.searchNotes(payload, notes, topK = 2)
                 hits.joinToString("\n") { "${it.title}: ${it.snippet}" }
             } else ""
+            val verifyRoute = AiModelRouter.route(
+                AiTaskKind.FACT_VERIFICATION,
+                geminiAiService.isNetworkOnline(),
+                guard.allowCloudAi,
+                guard.incognitoMode
+            ).route
             val res = geminiAiService.analyzeIntentAndVerify(payload, ragContext, guard)
             return res.fold(
                 onSuccess = { v ->
                     traces.add(AgentStepTrace("VerifierAgent", "StructuredSelfVerify", "${v.verificationStatus} (${v.detectedIntent})"))
-                    AgentExecutionReport("${v.improvedDraft}\n\n[${v.verificationStatus}] ${v.verificationNotes}", ModelRoute.GEMINI_HYDROGEN, v.verificationStatus, traces)
+                    AgentExecutionReport("${v.improvedDraft}\n\n[${v.verificationStatus}] ${v.verificationNotes}", verifyRoute, v.verificationStatus, traces)
                 },
                 onFailure = { err ->
                     traces.add(AgentStepTrace("VerifierAgent", "BlockedOrOffline", err.localizedMessage ?: "Unavailable"))
@@ -292,7 +302,7 @@ class MultiAgentOrchestrator(
                     appendLine(contextBlockRaw.trim())
                 }
                 if (isEmpty()) {
-                    append("On-device agent ready (${routing.reason}). Try /calc 24*15, /rag <query>, or enable Cloud AI for full Gemini synthesis.")
+                    append("On-device agent ready (${routing.reason}). Try /calc 24*15, /rag <query>, or enable Cloud AI for full AI synthesis.")
                 }
             }.trim()
             return AgentExecutionReport(localReply, ModelRoute.ON_DEVICE_FAST, "OFFLINE_EDGE", traces)
@@ -319,12 +329,12 @@ class MultiAgentOrchestrator(
             prompt = prompt,
             userContentToInspect = trimmed,
             guard = guard
-        ).last()
+        ).lastOrNull()
 
         return when (finalEvent) {
             is AiStreamEvent.Completed -> {
                 traces.add(AgentStepTrace("VerifierAgent", "Self-Check", "Completed via ${finalEvent.routeUsed.modelId}"))
-                AgentExecutionReport(finalEvent.text, finalEvent.routeUsed, "VERIFIED_GEMINI", traces)
+                AgentExecutionReport(finalEvent.text, finalEvent.routeUsed, "VERIFIED_AI", traces)
             }
             is AiStreamEvent.Blocked -> {
                 traces.add(AgentStepTrace("PrivacyGate", "Blocked", finalEvent.reason))
@@ -336,6 +346,9 @@ class MultiAgentOrchestrator(
             }
             is AiStreamEvent.Partial -> {
                 AgentExecutionReport(finalEvent.accumulated, finalEvent.routeUsed, "PARTIAL", traces)
+            }
+            null -> {
+                AgentExecutionReport("AI stream produced no output.", ModelRoute.ON_DEVICE_FAST, "EMPTY_RESPONSE", traces)
             }
         }
     }

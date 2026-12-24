@@ -39,8 +39,11 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
@@ -109,7 +112,7 @@ fun RagAgentsScreen(
                     Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         Text("Multi-Agent Console & MoE Model Router", style = MaterialTheme.typography.titleMedium)
                         Text(
-                            text = "Use /calc, /rag, or natural multi-step prompts. Router selects On-Device Edge, Gemini 3.5 Flash-Lite, or Gemini 4 Hydrogen automatically.",
+                            text = "Use /calc, /rag, or natural multi-step prompts. Sayan AI automatically selects the best available local or cloud capability.",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -240,9 +243,11 @@ fun RagAgentsScreen(
                         }
 
                         notes.forEach { n ->
-                            val dec = remember(n.encryptedBody) {
-                                runCatching { KeystoreCryptoEngine.decrypt(n.encryptedBody) }
-                                    .getOrDefault("[Encrypted note unavailable]")
+                            val dec by produceState(initialValue = "Decrypting...", key1 = n.encryptedBody) {
+                                value = withContext(Dispatchers.IO) {
+                                    runCatching { KeystoreCryptoEngine.decrypt(n.encryptedBody) }
+                                        .getOrDefault(KeystoreCryptoEngine.UNAVAILABLE_PLACEHOLDER)
+                                }
                             }
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Column(modifier = Modifier.weight(1f)) {
@@ -354,7 +359,7 @@ fun RagAgentsScreen(
                                     Spacer(Modifier.width(6.dp))
                                     OutlinedButton(
                                         onClick = {
-                                            viewModel.runAgentTask("${wf.triggerCommand} ${wf.promptTemplate}".trim())
+                                            viewModel.runAgentTask(wf.triggerCommand.trim())
                                             section = 0
                                         },
                                         enabled = wf.enabled && !isAgentRunning

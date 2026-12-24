@@ -53,10 +53,17 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -81,21 +88,24 @@ import java.util.Date
 import java.util.Locale
 
 private val allInlineAiActions = listOf(
-    "Rewrite", "Grammar Fix", "Spell Fix", "Translate", "Shorten", "Expand",
+    "Smart Reply", "Rewrite", "Grammar Fix", "Spell Fix", "Translate", "Shorten", "Expand",
     "Summarize", "Formal", "Professional", "Friendly", "Casual", "Polite",
     "Creative", "Explain", "Improve", "Generate Reply", "Banglish", "Verify"
 )
 
 @Composable
 fun AiCopilotSubPanel(
+    uiState: KeyboardUiState,
     preferences: KeyboardPreferences,
     palette: KeyboardPalette,
     onFeedback: () -> Unit,
-    controller: KeyboardController
+    controller: KeyboardController,
+    onPasteForSmartReply: () -> String? = { null },
+    isVaultLocked: Boolean = false
 ) {
     var askAiInput by remember { mutableStateOf("") }
     val actions = remember(preferences.customAiButtons) {
-        (preferences.customAiButtons + allInlineAiActions).distinct()
+        (listOf("Smart Reply") + preferences.customAiButtons + allInlineAiActions).distinct()
     }
 
     Column(
@@ -106,64 +116,145 @@ fun AiCopilotSubPanel(
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically
         ) {
-            OutlinedTextField(
-                value = askAiInput,
-                onValueChange = { askAiInput = it },
-                placeholder = { Text("Ask AI or /calc 15% of 45000", fontSize = 12.sp, color = palette.textMuted) },
-                singleLine = true,
-                colors = imeFieldColors(palette),
-                modifier = Modifier
-                    .weight(1f)
-                    .testTag("ime_ask_ai_input")
+            FilterChip(
+                selected = uiState.showSmartReplyTab,
+                onClick = { onFeedback(); controller.setShowSmartReplyTab(true) },
+                colors = imeChipColors(palette),
+                label = { Text("Smart Reply", fontSize = 11.sp, fontWeight = FontWeight.SemiBold) },
+                modifier = Modifier.testTag("ime_copilot_tab_smart_reply")
             )
-            Button(
-                onClick = {
-                    onFeedback()
-                    controller.runInlineAiAction("Ask AI", askAiInput)
-                },
-                colors = ButtonDefaults.buttonColors(containerColor = palette.accent),
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
-                modifier = Modifier
-                    .minimumInteractiveComponentSize()
-                    .testTag("ime_ask_ai_send")
+            FilterChip(
+                selected = !uiState.showSmartReplyTab,
+                onClick = { onFeedback(); controller.setShowSmartReplyTab(false) },
+                colors = imeChipColors(palette),
+                label = { Text("AI Actions", fontSize = 11.sp, fontWeight = FontWeight.SemiBold) },
+                modifier = Modifier.testTag("ime_copilot_tab_actions")
+            )
+            Spacer(Modifier.weight(1f))
+            TextButton(
+                onClick = { onFeedback(); controller.setSubPanel(KeyboardSubPanel.LETTERS) },
+                modifier = Modifier.minimumInteractiveComponentSize()
             ) {
-                Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "Run Ask AI", tint = palette.onAccent, modifier = Modifier.size(16.dp))
+                Text("Keys", color = palette.accent, fontSize = 11.sp)
             }
         }
 
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            actions.forEach { btn ->
-                Surface(
-                    color = palette.keyBg,
-                    shape = RoundedCornerShape(12.dp),
+        if (uiState.showSmartReplyTab) {
+            if (!preferences.smartReplyEnabled) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(104.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(palette.keyBg),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        "Smart Reply is turned OFF in Settings.",
+                        color = palette.textMuted,
+                        fontSize = 12.sp,
+                        modifier = Modifier.testTag("ime_smart_reply_disabled_notice")
+                    )
+                }
+            } else if (isVaultLocked) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(104.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(palette.keyBg),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        "App Lock is active. Unlock Sayan Keyboard to use Smart Reply.",
+                        color = palette.textMuted,
+                        fontSize = 12.sp
+                    )
+                }
+            } else {
+                ImeSmartReplySection(
+                    uiState = uiState,
+                    palette = palette,
+                    controller = controller,
+                    onPasteFromClipboard = onPasteForSmartReply,
+                    onFeedback = onFeedback
+                )
+            }
+        } else {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                OutlinedTextField(
+                    value = askAiInput,
+                    onValueChange = { askAiInput = it },
+                    placeholder = { Text("Ask AI or /calc 15% of 45000", fontSize = 12.sp, color = palette.textMuted) },
+                    singleLine = true,
+                    colors = imeFieldColors(palette),
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("ime_ask_ai_input")
+                )
+                Button(
+                    onClick = {
+                        onFeedback()
+                        controller.runInlineAiAction("Ask AI", askAiInput)
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = palette.accent),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
                     modifier = Modifier
                         .minimumInteractiveComponentSize()
-                        .border(1.dp, palette.accent.copy(alpha = 0.45f), RoundedCornerShape(12.dp))
-                        .clickable {
-                            onFeedback()
-                            controller.runInlineAiAction(btn)
-                        }
+                        .testTag("ime_ask_ai_send")
                 ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                    Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "Run Ask AI", tint = palette.onAccent, modifier = Modifier.size(16.dp))
+                }
+            }
+
+            val visibleActions = remember(actions, preferences.translationEnabled, preferences.smartReplyEnabled) {
+                actions.filter { btn ->
+                    (btn != "Translate" || preferences.translationEnabled) &&
+                        ((btn != "Smart Reply" && btn != "Generate Reply") || preferences.smartReplyEnabled)
+                }
+            }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                visibleActions.forEach { btn ->
+                    Surface(
+                        color = palette.keyBg,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .border(1.dp, palette.accent.copy(alpha = 0.45f), RoundedCornerShape(12.dp))
+                            .clickable {
+                                onFeedback()
+                                if (btn == "Smart Reply") {
+                                    controller.setShowSmartReplyTab(true)
+                                } else {
+                                    controller.runInlineAiAction(btn)
+                                }
+                            }
                     ) {
-                        Icon(
-                            if (btn == "Translate") Icons.Default.Translate else Icons.Default.AutoAwesome,
-                            contentDescription = null,
-                            tint = palette.accent,
-                            modifier = Modifier.size(15.dp)
-                        )
-                        Spacer(Modifier.width(6.dp))
-                        Text(btn, color = palette.textPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                if (btn == "Translate") Icons.Default.Translate else Icons.Default.AutoAwesome,
+                                contentDescription = null,
+                                tint = palette.accent,
+                                modifier = Modifier.size(15.dp)
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text(btn, color = palette.textPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                        }
                     }
                 }
             }
@@ -179,26 +270,79 @@ fun ClipboardSubPanel(
     controller: KeyboardController,
     onPinClipboard: (ClipboardItemEntity) -> Unit,
     onDeleteClipboard: (Long) -> Unit,
-    onClearUnpinnedClipboard: () -> Unit
+    onClearUnpinnedClipboard: () -> Unit,
+    isVaultLocked: Boolean = false,
+    clipboardHistoryEnabled: Boolean = true
 ) {
-    var searchQuery by remember { mutableStateOf("") }
-    var selectedCategory by remember { mutableStateOf("All") }
-    val categories = listOf("All", "Text", "OTP/Masked", "Pinned")
-
-    val activeClipboardItems = remember(clipboardItems) {
-        val now = System.currentTimeMillis()
-        clipboardItems.filter { it.isPinned || it.expiresAt == null || it.expiresAt > now }
+    if (!clipboardHistoryEnabled) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(236.dp)
+                .padding(12.dp),
+            verticalArrangement = Arrangement.Center,
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Text("Clipboard History is turned OFF", color = palette.accent, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+            Spacer(Modifier.height(6.dp))
+            Text("Enable Clipboard Features in Settings to save or browse clips.", color = palette.textMuted, fontSize = 12.sp)
+            Spacer(Modifier.height(10.dp))
+            TextButton(onClick = { controller.setSubPanel(KeyboardSubPanel.LETTERS) }) {
+                Text("Back to Keys", color = palette.textPrimary, fontSize = 12.sp)
+            }
+        }
+        return
+    }
+    if (isVaultLocked) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(236.dp)
+                .padding(12.dp),
+            verticalArrangement = Arrangement.Center,
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Text("Encrypted Clipboard Vault Locked", color = palette.accent, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+            Spacer(Modifier.height(6.dp))
+            Text("Unlock Sayan Keyboard app to view or paste saved clips.", color = palette.textMuted, fontSize = 12.sp)
+            Spacer(Modifier.height(10.dp))
+            TextButton(onClick = { controller.setSubPanel(KeyboardSubPanel.LETTERS) }) {
+                Text("Back to Keys", color = palette.textPrimary, fontSize = 12.sp)
+            }
+        }
+        return
     }
 
-    val decryptedItems = remember(activeClipboardItems) {
-        activeClipboardItems.map { item ->
-            val preview = if (item.isSensitive) {
-                item.previewMasked
-            } else {
-                runCatching { KeystoreCryptoEngine.decrypt(item.encryptedContent) }
-                    .getOrDefault("[Encrypted payload unavailable]")
+    var searchQuery by remember { mutableStateOf("") }
+    var selectedCategory by remember { mutableStateOf("All") }
+    var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(60_000L)
+            nowMs = System.currentTimeMillis()
+        }
+    }
+    val scope = rememberCoroutineScope()
+    val categories = listOf("All", "Text", "OTP/Masked", "Pinned")
+
+    val activeClipboardItems = remember(clipboardItems, nowMs) {
+        clipboardItems.filter { it.isPinned || it.expiresAt == null || it.expiresAt > nowMs }
+    }
+
+    val decryptedItems by produceState<List<Pair<ClipboardItemEntity, String>>>(
+        initialValue = emptyList(),
+        key1 = activeClipboardItems
+    ) {
+        value = withContext(Dispatchers.IO) {
+            activeClipboardItems.map { item ->
+                val preview = if (item.isSensitive) {
+                    item.previewMasked
+                } else {
+                    runCatching { KeystoreCryptoEngine.decrypt(item.encryptedContent) }
+                        .getOrDefault(KeystoreCryptoEngine.UNAVAILABLE_PLACEHOLDER)
+                }
+                item to preview
             }
-            item to preview
         }
     }
 
@@ -291,18 +435,27 @@ fun ClipboardSubPanel(
                             .background(palette.keyBg)
                             .clickable {
                                 onFeedback()
-                                val commitText = if (item.isSensitive) {
-                                    runCatching { KeystoreCryptoEngine.decrypt(item.encryptedContent) }
-                                        .getOrDefault("[Encrypted payload unavailable]")
+                                if (item.isSensitive) {
+                                    scope.launch {
+                                        val commitText = withContext(Dispatchers.IO) {
+                                            runCatching { KeystoreCryptoEngine.decrypt(item.encryptedContent) }
+                                                .getOrDefault(KeystoreCryptoEngine.UNAVAILABLE_PLACEHOLDER)
+                                        }
+                                        if (commitText != KeystoreCryptoEngine.UNAVAILABLE_PLACEHOLDER) {
+                                            controller.commitTextDirect(commitText)
+                                        } else {
+                                            controller.showInlineStatus("Clipboard item could not be decrypted.")
+                                        }
+                                        controller.setSubPanel(KeyboardSubPanel.LETTERS)
+                                    }
                                 } else {
-                                    displayPreview
+                                    if (displayPreview != KeystoreCryptoEngine.UNAVAILABLE_PLACEHOLDER) {
+                                        controller.commitTextDirect(displayPreview)
+                                    } else {
+                                        controller.showInlineStatus("Clipboard item could not be decrypted.")
+                                    }
+                                    controller.setSubPanel(KeyboardSubPanel.LETTERS)
                                 }
-                                if (commitText != "[Encrypted payload unavailable]") {
-                                    controller.commitTextDirect(commitText)
-                                } else {
-                                    controller.showInlineStatus("Clipboard item could not be decrypted.")
-                                }
-                                controller.setSubPanel(KeyboardSubPanel.LETTERS)
                             }
                             .padding(horizontal = 10.dp, vertical = 6.dp),
                         verticalAlignment = Alignment.CenterVertically
@@ -318,7 +471,7 @@ fun ClipboardSubPanel(
                             val meta = buildString {
                                 append(item.category)
                                 if (item.expiresAt != null && !item.isPinned) {
-                                    val minsLeft = ((item.expiresAt - System.currentTimeMillis()) / 60_000L).coerceAtLeast(1L)
+                                    val minsLeft = ((item.expiresAt - nowMs) / 60_000L).coerceAtLeast(1L)
                                     append(" • Auto-deletes in ${minsLeft}m")
                                 }
                             }
@@ -431,8 +584,7 @@ fun EmojiAndSymbolsSubPanel(
                 items(gridItems) { item ->
                     Box(
                         modifier = Modifier
-                            .minimumInteractiveComponentSize()
-                            .height(44.dp)
+                            .height(48.dp)
                             .clip(RoundedCornerShape(10.dp))
                             .background(palette.keyBg)
                             .clickable {
@@ -459,10 +611,11 @@ fun ProToolsSubPanel(
     palette: KeyboardPalette,
     onFeedback: () -> Unit,
     controller: KeyboardController,
-    initialTab: Int = 0
+    initialTab: Int = 0,
+    developerToolsEnabled: Boolean = true
 ) {
-    var calcExpr by remember { mutableStateOf("15% of 45000") }
-    var calcOutput by remember { mutableStateOf(CalculatorTool.evaluate("15% of 45000").getOrNull().orEmpty()) }
+    var calcExpr by remember { mutableStateOf("") }
+    var calcOutput by remember { mutableStateOf("") }
     var activeToolTab by remember { mutableIntStateOf(initialTab.coerceIn(0, 3)) }
     LaunchedEffect(initialTab) {
         activeToolTab = initialTab.coerceIn(0, 3)
@@ -566,8 +719,7 @@ fun ProToolsSubPanel(
                     items(KeyboardLayouts.electricalAndEngineeringSymbols) { sym ->
                         Box(
                             modifier = Modifier
-                                .minimumInteractiveComponentSize()
-                                .height(42.dp)
+                                .height(48.dp)
                                 .clip(RoundedCornerShape(8.dp))
                                 .background(palette.keyBg)
                                 .clickable {
@@ -582,25 +734,43 @@ fun ProToolsSubPanel(
                 }
             }
             2 -> {
-                LazyColumn(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    items(KeyboardLayouts.developerSnippets) { (lang, snippet) ->
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .minimumInteractiveComponentSize()
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(palette.keyBg)
-                                .clickable {
-                                    onFeedback()
-                                    controller.commitTextDirect(snippet)
-                                }
-                                .padding(horizontal = 10.dp, vertical = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Icon(Icons.Default.Code, contentDescription = null, tint = palette.accent, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(8.dp))
-                            Text(lang, color = palette.accent, fontWeight = FontWeight.Bold, fontSize = 12.sp, modifier = Modifier.width(56.dp))
-                            Text(snippet, color = palette.textPrimary, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                if (!developerToolsEnabled) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(140.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(palette.keyBg),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            "Developer Tools are turned OFF in Settings.",
+                            color = palette.textMuted,
+                            fontSize = 12.sp,
+                            modifier = Modifier.testTag("ime_dev_tools_disabled_notice")
+                        )
+                    }
+                } else {
+                    LazyColumn(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        items(KeyboardLayouts.developerSnippets) { (lang, snippet) ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .minimumInteractiveComponentSize()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(palette.keyBg)
+                                    .clickable {
+                                        onFeedback()
+                                        controller.commitTextDirect(snippet)
+                                    }
+                                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(Icons.Default.Code, contentDescription = null, tint = palette.accent, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(8.dp))
+                                Text(lang, color = palette.accent, fontWeight = FontWeight.Bold, fontSize = 12.sp, modifier = Modifier.width(56.dp))
+                                Text(snippet, color = palette.textPrimary, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
                         }
                     }
                 }
@@ -647,8 +817,8 @@ fun ProToolsSubPanel(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        val todayDate = remember { SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date()) }
-                        val timeNow = remember { SimpleDateFormat("HH:mm", Locale.US).format(Date()) }
+                        val todayDate = remember(activeToolTab) { SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date()) }
+                        val timeNow = remember(activeToolTab) { SimpleDateFormat("HH:mm", Locale.US).format(Date()) }
                         Surface(
                             color = palette.keyBg,
                             shape = RoundedCornerShape(10.dp),
@@ -700,7 +870,7 @@ fun HandwritingPadPanel(
         ) {
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 if (uiState.handwritingCandidates.isEmpty()) {
-                    Text("Draw letter or digit below", color = palette.textMuted, fontSize = 12.sp)
+                    Text("Basic Latin/digit stroke pad (draw below)", color = palette.textMuted, fontSize = 12.sp)
                 } else {
                     uiState.handwritingCandidates.forEach { cand ->
                         Surface(

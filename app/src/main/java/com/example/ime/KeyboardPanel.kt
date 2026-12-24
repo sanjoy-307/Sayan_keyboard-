@@ -31,6 +31,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -55,15 +56,18 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -82,9 +86,13 @@ import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -116,10 +124,13 @@ fun LipiKeyboardPanel(
     onClearUnpinnedClipboard: () -> Unit = {},
     isVoiceListening: Boolean = false,
     isTtsSpeaking: Boolean = false,
+    voiceStatusText: String = if (isTtsSpeaking) "Speaking..." else if (isVoiceListening) "Listening..." else "Speak Now",
     universalVoiceState: UniversalVoiceUiState? = null,
     universalVoiceEngine: UniversalVoiceEngine? = null,
     onRequestUvMicStart: (Boolean) -> Unit = {},
     onUpdatePrefs: ((KeyboardPreferences) -> KeyboardPreferences) -> Unit = {},
+    onPasteForSmartReply: () -> String? = { null },
+    isVaultLocked: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     val view = LocalView.current
@@ -176,6 +187,7 @@ fun LipiKeyboardPanel(
                 } else Modifier
             )
             .clip(outerShape)
+            .background(palette.boardBg)
     ) {
         KeyboardBackgroundLayer(preferences = preferences, palette = palette)
 
@@ -197,8 +209,9 @@ fun LipiKeyboardPanel(
                 .align(alignment)
                 .padding(horizontal = 4.dp, vertical = 6.dp)
         ) {
-            val enterAnim = if (preferences.animationsEnabled) fadeIn() else EnterTransition.None
-            val exitAnim = if (preferences.animationsEnabled) fadeOut() else ExitTransition.None
+            val animationsActive = preferences.animationsEnabled && !preferences.performanceModeEnabled
+            val enterAnim = if (animationsActive) fadeIn() else EnterTransition.None
+            val exitAnim = if (animationsActive) fadeOut() else ExitTransition.None
 
             // 1. Privacy / Sensitive / Operating Mode Banner
             AnimatedVisibility(
@@ -283,10 +296,28 @@ fun LipiKeyboardPanel(
                             TextButton(onClick = { controller.dismissAiPreview() }) {
                                 Text("Dismiss", color = palette.textMuted, fontSize = 12.sp)
                             }
-                            if (!uiState.isAiRunning && uiState.canApplyAiPreview) {
+                            if (!uiState.isAiRunning && uiState.pendingClearAllConfirm) {
                                 Button(
                                     onClick = {
-                                        uiState.aiInlinePreview?.let { controller.replaceFullTextInSandboxOrSelection(it) }
+                                        triggerFeedback()
+                                        controller.confirmPendingClearAll()
+                                    },
+                                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                    modifier = Modifier.testTag("ime_confirm_clear_all_btn")
+                                ) {
+                                    Text("Clear All", fontSize = 12.sp, color = MaterialTheme.colorScheme.onError)
+                                }
+                            } else if (!uiState.isAiRunning && uiState.canApplyAiPreview) {
+                                Button(
+                                    onClick = {
+                                        uiState.aiInlinePreview?.let {
+                                            if (uiState.aiPreviewIsSmartReply) {
+                                                controller.applySmartReplyText(it)
+                                            } else {
+                                                controller.replaceFullTextInSandboxOrSelection(it)
+                                            }
+                                        }
                                     },
                                     colors = ButtonDefaults.buttonColors(containerColor = palette.accent),
                                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
@@ -311,14 +342,20 @@ fun LipiKeyboardPanel(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState())
                     .padding(horizontal = 4.dp, vertical = 3.dp),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.CenterVertically
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
+                Row(
+                    modifier = Modifier
+                        .weight(1f)
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
                 enabledTools.forEach { toolKey ->
                     when (toolKey) {
-                        "Translate" -> ToolbarIconPill(
+                        "Translate" -> if (preferences.universalVoiceEnabled) ToolbarIconPill(
                             icon = Icons.Default.Translate,
                             label = "Translate",
                             active = uiState.subPanel == KeyboardSubPanel.UNIVERSAL_VOICE,
@@ -354,19 +391,30 @@ fun LipiKeyboardPanel(
                                 if (uiState.subPanel == KeyboardSubPanel.AI_COPILOT) KeyboardSubPanel.LETTERS else KeyboardSubPanel.AI_COPILOT
                             )
                         }
-                        "Voice" -> ToolbarIconPill(
-                            icon = Icons.Default.Mic,
-                            label = if (isVoiceListening) "Listening" else "Voice",
-                            active = isVoiceListening,
-                            palette = palette,
-                            testTag = "ime_voice_btn"
-                        ) {
-                            triggerFeedback()
-                            onVoiceTap()
+                        "Voice" -> if (preferences.voiceEnabled) {
+                            val voiceLangBadge = remember(preferences.voiceLanguageOverride, uiState.activeLayout) {
+                                preferences.resolveVoiceLocaleShortLabel(uiState.activeLayout)
+                            }
+                            val voiceLabel = when {
+                                isTtsSpeaking -> voiceStatusText
+                                isVoiceListening -> "$voiceStatusText · $voiceLangBadge"
+                                voiceStatusText == "Starting mic..." || voiceStatusText == "Processing..." -> "$voiceStatusText · $voiceLangBadge"
+                                else -> "Voice · $voiceLangBadge"
+                            }
+                            ToolbarIconPill(
+                                icon = Icons.Default.Mic,
+                                label = voiceLabel,
+                                active = isVoiceListening || voiceStatusText == "Starting mic...",
+                                palette = palette,
+                                testTag = "ime_voice_btn"
+                            ) {
+                                triggerFeedback()
+                                onVoiceTap()
+                            }
                         }
-                        "Speak" -> ToolbarIconPill(
+                        "Speak" -> if (preferences.ttsEnabled) ToolbarIconPill(
                             icon = Icons.AutoMirrored.Filled.VolumeUp,
-                            label = if (isTtsSpeaking) "Stop" else "Speak",
+                            label = if (isTtsSpeaking) "Stop" else "Read",
                             active = isTtsSpeaking,
                             palette = palette,
                             testTag = "ime_tts_btn"
@@ -374,7 +422,7 @@ fun LipiKeyboardPanel(
                             triggerFeedback()
                             onSpeakDraftTap()
                         }
-                        "Clip" -> ToolbarIconPill(
+                        "Clip" -> if (preferences.clipboardHistoryEnabled) ToolbarIconPill(
                             icon = Icons.Default.ContentPaste,
                             label = "Clip",
                             active = uiState.subPanel == KeyboardSubPanel.CLIPBOARD,
@@ -424,6 +472,89 @@ fun LipiKeyboardPanel(
                         }
                     }
                 }
+                }
+                // Compact real live Typing Speed Meter (WPM) — independently controlled by showTypingSpeedMeter
+                if (preferences.showTypingSpeedMeter) {
+                    val wpm = uiState.typingWpm
+                    val wpmColor = when {
+                        wpm >= 40 -> Color(0xFF10B981)
+                        wpm > 0 -> palette.accent
+                        else -> palette.textMuted
+                    }
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(palette.specialKeyBg.copy(alpha = 0.85f))
+                            .padding(horizontal = 8.dp, vertical = 5.dp)
+                            .semantics(mergeDescendants = true) {
+                                contentDescription = "Typing speed $wpm words per minute"
+                            }
+                            .testTag("ime_wpm_meter"),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = "$wpm WPM",
+                            color = wpmColor,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1
+                        )
+                    }
+                }
+                val perfScore = uiState.perfScorePercent
+                val perfAvg = uiState.avgCommitLatencyMs
+                val perfDesc = remember(perfScore, perfAvg) {
+                    if (perfScore != null && perfAvg != null) {
+                        "Keystroke handler responsiveness ${perfScore} percent (local Kotlin budget vs 16.7ms), average ${String.format(java.util.Locale.US, "%.2f", perfAvg)} milliseconds"
+                    } else {
+                        "Keystroke handler responsiveness not measured yet"
+                    }
+                }
+                val arcColor = when {
+                    perfScore == null -> palette.textMuted.copy(alpha = 0.45f)
+                    perfScore >= 80 -> Color(0xFF10B981)
+                    perfScore >= 50 -> Color(0xFFF59E0B)
+                    else -> Color(0xFFEF4444)
+                }
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(palette.specialKeyBg.copy(alpha = 0.85f))
+                        .padding(horizontal = 6.dp, vertical = 4.dp)
+                        .semantics(mergeDescendants = true) { contentDescription = perfDesc }
+                        .testTag("ime_perf_indicator"),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Box(contentAlignment = Alignment.Center, modifier = Modifier.size(24.dp)) {
+                        Canvas(modifier = Modifier.size(24.dp)) {
+                            drawArc(
+                                color = palette.borderColor.copy(alpha = 0.5f),
+                                startAngle = 0f,
+                                sweepAngle = 360f,
+                                useCenter = false,
+                                style = Stroke(width = 3.dp.toPx(), cap = StrokeCap.Round)
+                            )
+                            val sweep = if (perfScore != null) (perfScore / 100f) * 360f else 0f
+                            if (sweep > 0f) {
+                                drawArc(
+                                    color = arcColor,
+                                    startAngle = -90f,
+                                    sweepAngle = sweep,
+                                    useCenter = false,
+                                    style = Stroke(width = 3.dp.toPx(), cap = StrokeCap.Round)
+                                )
+                            }
+                        }
+                        Text(
+                            text = perfScore?.let { "$it%" } ?: "--",
+                            color = palette.textPrimary,
+                            fontSize = 7.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1
+                        )
+                    }
+                }
             }
 
             // 4. Quick 4-Slot Language Selector Overlay Bar
@@ -454,8 +585,8 @@ fun LipiKeyboardPanel(
                 }
             }
 
-            // 5. Prediction Strip (respects RTL scripts such as Arabic)
-            if (!uiState.isPasswordProtected && uiState.subPanel == KeyboardSubPanel.LETTERS) {
+            // 5. Prediction Strip (respects RTL scripts such as Arabic & independent suggestionsEnabled toggle)
+            if (!uiState.isPasswordProtected && preferences.suggestionsEnabled && uiState.subPanel == KeyboardSubPanel.LETTERS) {
                 CompositionLocalProvider(
                     LocalLayoutDirection provides if (uiState.activeLayout.isRtl) LayoutDirection.Rtl else LayoutDirection.Ltr
                 ) {
@@ -469,8 +600,8 @@ fun LipiKeyboardPanel(
                             Box(
                                 modifier = Modifier
                                     .weight(1f)
-                                    .minimumInteractiveComponentSize()
-                                    .height(36.dp)
+                                    .height(48.dp)
+                                    .padding(vertical = 4.dp)
                                     .clip(RoundedCornerShape(8.dp))
                                     .background(palette.specialKeyBg.copy(alpha = preferences.keyAlpha))
                                     .clickable {
@@ -506,21 +637,26 @@ fun LipiKeyboardPanel(
             when (uiState.subPanel) {
                 KeyboardSubPanel.AI_COPILOT -> {
                     AiCopilotSubPanel(
-                        preferences = preferences,
-                        palette = palette,
-                        onFeedback = ::triggerFeedback,
-                        controller = controller
-                    )
-                    KeyGridLetters(
-                        rows = activeRows,
                         uiState = uiState,
                         preferences = preferences,
                         palette = palette,
-                        keyCorner = keyCorner,
-                        isWideSplit = isWideSplit,
                         onFeedback = ::triggerFeedback,
-                        controller = controller
+                        controller = controller,
+                        onPasteForSmartReply = onPasteForSmartReply,
+                        isVaultLocked = isVaultLocked
                     )
+                    if (!uiState.showSmartReplyTab) {
+                        KeyGridLetters(
+                            rows = activeRows,
+                            uiState = uiState,
+                            preferences = preferences,
+                            palette = palette,
+                            keyCorner = keyCorner,
+                            isWideSplit = isWideSplit,
+                            onFeedback = ::triggerFeedback,
+                            controller = controller
+                        )
+                    }
                 }
 
                 KeyboardSubPanel.CLIPBOARD -> {
@@ -531,7 +667,9 @@ fun LipiKeyboardPanel(
                         controller = controller,
                         onPinClipboard = onPinClipboard,
                         onDeleteClipboard = onDeleteClipboard,
-                        onClearUnpinnedClipboard = onClearUnpinnedClipboard
+                        onClearUnpinnedClipboard = onClearUnpinnedClipboard,
+                        isVaultLocked = isVaultLocked,
+                        clipboardHistoryEnabled = preferences.clipboardHistoryEnabled
                     )
                 }
 
@@ -549,7 +687,8 @@ fun LipiKeyboardPanel(
                         palette = palette,
                         onFeedback = ::triggerFeedback,
                         controller = controller,
-                        initialTab = uiState.preferredToolTab
+                        initialTab = uiState.preferredToolTab,
+                        developerToolsEnabled = preferences.developerToolsEnabled
                     )
                 }
 
@@ -581,11 +720,28 @@ fun LipiKeyboardPanel(
                 }
 
                 KeyboardSubPanel.UNIVERSAL_VOICE -> {
-                    val hasMic = androidx.core.content.ContextCompat.checkSelfPermission(
-                        context,
-                        android.Manifest.permission.RECORD_AUDIO
-                    ) == android.content.pm.PackageManager.PERMISSION_GRANTED
-                    if (universalVoiceEngine != null && universalVoiceState != null) {
+                    if (!preferences.universalVoiceEnabled) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(160.dp)
+                                .padding(16.dp),
+                            verticalArrangement = Arrangement.Center,
+                            horizontalAlignment = Alignment.CenterHorizontally
+                        ) {
+                            Text("Universal Voice is turned OFF", color = palette.accent, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                            Spacer(Modifier.height(6.dp))
+                            Text("Enable Universal Voice in Settings to use live modes.", color = palette.textMuted, fontSize = 12.sp)
+                            Spacer(Modifier.height(8.dp))
+                            TextButton(onClick = { controller.setSubPanel(KeyboardSubPanel.LETTERS) }) {
+                                Text("Back to Keys", color = palette.textPrimary, fontSize = 12.sp)
+                            }
+                        }
+                    } else if (universalVoiceEngine != null && universalVoiceState != null) {
+                        val hasMic = androidx.core.content.ContextCompat.checkSelfPermission(
+                            context,
+                            android.Manifest.permission.RECORD_AUDIO
+                        ) == android.content.pm.PackageManager.PERMISSION_GRANTED
                         UniversalVoiceImePanel(
                             uvState = universalVoiceState,
                             preferences = preferences,
@@ -642,17 +798,21 @@ private fun ToolbarIconPill(
     testTag: String,
     onClick: () -> Unit
 ) {
-    Row(
+    Box(
         modifier = Modifier
             .minimumInteractiveComponentSize()
-            .height(34.dp)
-            .clip(RoundedCornerShape(16.dp))
-            .background(if (active) palette.accent else palette.specialKeyBg)
             .clickable(onClick = onClick)
-            .padding(horizontal = 10.dp)
             .testTag(testTag),
-        verticalAlignment = Alignment.CenterVertically
+        contentAlignment = Alignment.Center
     ) {
+        Row(
+            modifier = Modifier
+                .height(34.dp)
+                .clip(RoundedCornerShape(16.dp))
+                .background(if (active) palette.accent else palette.specialKeyBg)
+                .padding(horizontal = 10.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
         Icon(
             imageVector = icon,
             contentDescription = label,
@@ -666,6 +826,7 @@ private fun ToolbarIconPill(
             fontSize = 11.sp,
             fontWeight = FontWeight.SemiBold
         )
+        }
     }
 }
 
@@ -691,18 +852,19 @@ private fun KeyGridLetters(
     val keySurfaceColor = palette.keyBg.copy(alpha = preferences.keyAlpha)
     val specialSurfaceColor = palette.specialKeyBg.copy(alpha = preferences.keyAlpha)
     val borderWidth = if (preferences.keyShape == KeyShapeStyle.GLASS && preferences.keyBorderWidthDp == 0f) 1f else preferences.keyBorderWidthDp
+    val keyShape = remember(keyCorner) { RoundedCornerShape(keyCorner) }
     val keyChrome: Modifier.(Color) -> Modifier = { bg ->
         this
             .then(
                 if (preferences.keyShadowDp > 0.2f) {
-                    Modifier.shadow(preferences.keyShadowDp.dp, RoundedCornerShape(keyCorner))
+                    Modifier.shadow(preferences.keyShadowDp.dp, keyShape)
                 } else Modifier
             )
-            .clip(RoundedCornerShape(keyCorner))
+            .clip(keyShape)
             .background(bg)
             .then(
                 if (borderWidth > 0.05f) {
-                    Modifier.border(borderWidth.dp, palette.borderColor, RoundedCornerShape(keyCorner))
+                    Modifier.border(borderWidth.dp, palette.borderColor, keyShape)
                 } else Modifier
             )
     }
@@ -710,8 +872,8 @@ private fun KeyGridLetters(
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .pointerInput(uiState.activeLayout, isSymbols) {
-                if (!isSymbols && uiState.activeLayout.usesQwertyKeys) {
+            .pointerInput(uiState.activeLayout, isSymbols, preferences.swipeTypingEnabled) {
+                if (!isSymbols && preferences.swipeTypingEnabled && uiState.activeLayout.usesQwertyKeys) {
                     detectDragGestures(
                         onDragStart = { offset ->
                             swipeTrail.clear()
@@ -724,7 +886,9 @@ private fun KeyGridLetters(
                             val w = size.width.toFloat().coerceAtLeast(1f)
                             val h = size.height.toFloat().coerceAtLeast(1f)
                             val normalized = swipeTrail.map { SwipePoint(it.x / w, it.y / h) }
-                            controller.onSwipeCompleted(normalized)
+                            if (isSignificantSwipeTrail(normalized)) {
+                                controller.onSwipeCompleted(normalized)
+                            }
                             swipeTrail.clear()
                         },
                         onDragCancel = { swipeTrail.clear() }
@@ -742,16 +906,23 @@ private fun KeyGridLetters(
                         Box(
                             modifier = Modifier
                                 .weight(1f)
-                                .minimumInteractiveComponentSize()
-                                .height(34.dp)
-                                .keyChrome(specialSurfaceColor)
+                                .height(48.dp)
                                 .clickable {
                                     onFeedback()
                                     controller.onKeyTap(fnKey)
-                                },
+                                }
+                                .padding(vertical = 5.dp),
                             contentAlignment = Alignment.Center
                         ) {
-                            Text(fnKey, color = palette.accent, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(36.dp)
+                                    .keyChrome(specialSurfaceColor),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(fnKey, color = palette.accent, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                            }
                         }
                     }
                 }
@@ -766,21 +937,108 @@ private fun KeyGridLetters(
                         Box(
                             modifier = Modifier
                                 .weight(1f)
-                                .minimumInteractiveComponentSize()
-                                .height(38.dp)
-                                .keyChrome(keySurfaceColor)
+                                .height(48.dp)
                                 .clickable {
                                     onFeedback()
                                     controller.onKeyTap(numKey)
-                                },
+                                }
+                                .padding(vertical = 4.dp),
                             contentAlignment = Alignment.Center
                         ) {
-                            Text(numKey, color = palette.textPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(38.dp)
+                                    .keyChrome(keySurfaceColor),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(numKey, color = palette.textPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                            }
                         }
                     }
                 }
             }
 
+            // Clean Bangla hasanta/fola/matra & conjunct (যুক্তাক্ষর) quick strip for readable, effortless typing
+            if (!isSymbols && KeyboardLayouts.isBanglaLayout(uiState.activeLayout)) {
+                var showConjuncts by remember { mutableStateOf(false) }
+                val stripItems = if (showConjuncts) KeyboardLayouts.banglaConjunctStrip else KeyboardLayouts.banglaDiacriticAndFolaStrip
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(keyGap),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .height(48.dp)
+                            .clickable {
+                                onFeedback()
+                                showConjuncts = !showConjuncts
+                            }
+                            .padding(vertical = 6.dp)
+                            .testTag("bn_strip_toggle"),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .height(34.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(palette.accent.copy(alpha = 0.16f))
+                                .border(1.dp, palette.accent.copy(alpha = 0.35f), RoundedCornerShape(8.dp))
+                                .padding(horizontal = 10.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = if (showConjuncts) "ফলা/কার" else "যুক্তাক্ষর",
+                                color = palette.accent,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1
+                            )
+                        }
+                    }
+                    stripItems.forEach { glyph ->
+                        val displayGlyph = if (glyph == "্") "◌্" else if (glyph in setOf("া", "ি", "ী", "ু", "ূ", "ৃ", "ে", "ৈ", "ো", "ৌ", "ঁ", "ং", "ঃ")) "◌$glyph" else glyph
+                        Box(
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .height(48.dp)
+                                .clickable {
+                                    onFeedback()
+                                    controller.onKeyTap(glyph)
+                                }
+                                .padding(vertical = 6.dp)
+                                .testTag("bn_quick_$glyph"),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .widthIn(min = 34.dp)
+                                    .height(34.dp)
+                                    .keyChrome(specialSurfaceColor)
+                                    .padding(horizontal = 8.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = displayGlyph,
+                                    color = palette.textPrimary,
+                                    fontSize = 15.sp,
+                                    lineHeight = 20.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            CompositionLocalProvider(
+                LocalLayoutDirection provides if (uiState.activeLayout.isRtl) LayoutDirection.Rtl else LayoutDirection.Ltr
+            ) {
+            Column(verticalArrangement = Arrangement.spacedBy(keyGap)) {
             rows.forEachIndexed { rowIdx, keys ->
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -819,46 +1077,57 @@ private fun KeyGridLetters(
                         } else {
                             keyChar
                         }
-                        Box(
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(keyHeight)
-                                .then(
-                                    if (preferences.keyShadowDp > 0.2f) {
-                                        Modifier.shadow(preferences.keyShadowDp.dp, RoundedCornerShape(keyCorner))
-                                    } else Modifier
-                                )
-                                .clip(RoundedCornerShape(keyCorner))
-                                .background(keySurfaceColor)
-                                .then(
-                                    if (borderWidth > 0.05f) {
-                                        Modifier.border(borderWidth.dp, palette.borderColor, RoundedCornerShape(keyCorner))
-                                    } else Modifier
-                                )
-                                .clickable {
-                                    onFeedback()
-                                    controller.onKeyTap(keyChar)
-                                }
-                                .testTag("key_$keyChar"),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text(
-                                text = display,
-                                color = palette.textPrimary,
-                                fontSize = fontSizeSp.sp,
-                                fontWeight = FontWeight.Medium
-                            )
+                        val secondaryHint = remember(uiState.activeLayout, keyChar, uiState.isShifted, isSymbols) {
+                            if (isSymbols) null else KeyboardLayouts.secondaryHintForKey(uiState.activeLayout, keyChar, uiState.isShifted)
                         }
+                        LetterKeyButton(
+                            display = display,
+                            keyChar = keyChar,
+                            secondaryHint = secondaryHint,
+                            keyHeight = keyHeight,
+                            keyShape = keyShape,
+                            keyShadowDp = preferences.keyShadowDp,
+                            keySurfaceColor = keySurfaceColor,
+                            borderWidth = borderWidth,
+                            borderColor = palette.borderColor,
+                            textColor = palette.textPrimary,
+                            hintColor = palette.textMuted,
+                            fontSizeSp = fontSizeSp,
+                            modifier = Modifier.weight(1f),
+                            onTap = {
+                                onFeedback()
+                                controller.onKeyTap(keyChar)
+                            },
+                            onLongPress = secondaryHint?.let { hint ->
+                                {
+                                    onFeedback()
+                                    controller.onKeyTap(hint)
+                                }
+                            }
+                        )
                     }
 
                     if (rowIdx == 2) {
                         val backspaceScope = rememberCoroutineScope()
+                        val swipeWordThresholdPx = with(LocalDensity.current) { -42.dp.toPx() }
+                        var activeRepeatJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+                        var activeHoldRepeating by remember { mutableStateOf(false) }
+                        DisposableEffect(controller) {
+                            onDispose {
+                                activeRepeatJob?.cancel()
+                                activeRepeatJob = null
+                                if (activeHoldRepeating) {
+                                    activeHoldRepeating = false
+                                    controller.onBackspaceHoldEnded()
+                                }
+                            }
+                        }
                         Box(
                             modifier = Modifier
                                 .weight(1.4f)
                                 .height(keyHeight)
                                 .keyChrome(specialSurfaceColor)
-                                .pointerInput(controller) {
+                                .pointerInput(controller, swipeWordThresholdPx) {
                                     awaitEachGesture {
                                         val down = awaitFirstDown(requireUnconsumed = false)
                                         down.consume()
@@ -866,14 +1135,15 @@ private fun KeyGridLetters(
                                         controller.onBackspaceTap(fastRepeat = false)
                                         var swipedWord = false
                                         var dragAccumX = 0f
-                                        var heldAndRepeating = false
+                                        activeHoldRepeating = false
                                         val repeatJob = backspaceScope.launch {
                                             delay(260L)
                                             if (swipedWord) return@launch
-                                            heldAndRepeating = true
+                                            activeHoldRepeating = true
                                             var count = 0
                                             while (true) {
-                                                controller.onBackspaceTap(fastRepeat = true)
+                                                val deleted = controller.onBackspaceTap(fastRepeat = true)
+                                                if (!deleted) break
                                                 count++
                                                 val intervalMs = when {
                                                     count < 12 -> 42L
@@ -883,6 +1153,7 @@ private fun KeyGridLetters(
                                                 delay(intervalMs)
                                             }
                                         }
+                                        activeRepeatJob = repeatJob
                                         try {
                                             while (true) {
                                                 val event = awaitPointerEvent()
@@ -892,19 +1163,21 @@ private fun KeyGridLetters(
                                                 }
                                                 val dx = change.position.x - change.previousPosition.x
                                                 dragAccumX += dx
-                                                if (!heldAndRepeating && !swipedWord && dragAccumX < -42f) {
+                                                if (!activeHoldRepeating && !swipedWord && dragAccumX < swipeWordThresholdPx) {
                                                     swipedWord = true
                                                     repeatJob.cancel()
                                                     onFeedback()
                                                     controller.onBackspaceWord()
                                                     change.consume()
-                                                } else if (heldAndRepeating) {
+                                                } else if (activeHoldRepeating) {
                                                     change.consume()
                                                 }
                                             }
                                         } finally {
                                             repeatJob.cancel()
-                                            if (heldAndRepeating) {
+                                            if (activeRepeatJob === repeatJob) activeRepeatJob = null
+                                            if (activeHoldRepeating) {
+                                                activeHoldRepeating = false
                                                 controller.onBackspaceHoldEnded()
                                             }
                                         }
@@ -922,6 +1195,8 @@ private fun KeyGridLetters(
                         }
                     }
                 }
+            }
+            }
             }
 
             // Bottom Action Row
@@ -1010,8 +1285,17 @@ private fun KeyGridLetters(
                         .testTag("key_space"),
                     contentAlignment = Alignment.Center
                 ) {
+                    val latencyLabel = remember(uiState.measuredKeystrokeCount, uiState.lastCommitLatencyMs, uiState.lastCommitLatencyExactMs) {
+                        val exact = uiState.lastCommitLatencyExactMs
+                        when {
+                            uiState.measuredKeystrokeCount <= 0 -> "--"
+                            exact != null && exact < 1.0 -> "<1ms"
+                            exact != null -> "${exact.toLong()}ms"
+                            else -> "${uiState.lastCommitLatencyMs}ms"
+                        }
+                    }
                     Text(
-                        text = "◀ ${uiState.activeLayout.label} • ${uiState.lastCommitLatencyMs}ms ▶",
+                        text = "◀ ${uiState.activeLayout.label} • $latencyLabel ▶",
                         color = palette.textMuted,
                         fontSize = 11.sp,
                         maxLines = 1,
@@ -1062,7 +1346,7 @@ private fun KeyGridLetters(
             }
         }
 
-        if (swipeTrail.size > 1) {
+        if (preferences.swipeTypingEnabled && swipeTrail.size > 1) {
             Canvas(modifier = Modifier.matchParentSize()) {
                 val path = Path().apply {
                     moveTo(swipeTrail.first().x, swipeTrail.first().y)
@@ -1079,3 +1363,97 @@ private fun KeyGridLetters(
         }
     }
 }
+
+internal fun isSignificantSwipeTrail(points: List<SwipePoint>): Boolean {
+    if (points.size < 4) return false
+    var minX = Float.POSITIVE_INFINITY
+    var maxX = Float.NEGATIVE_INFINITY
+    var pathLength = 0f
+    for (i in points.indices) {
+        val p = points[i]
+        if (p.x < minX) minX = p.x
+        if (p.x > maxX) maxX = p.x
+        if (i > 0) {
+            val prev = points[i - 1]
+            val dx = p.x - prev.x
+            val dy = p.y - prev.y
+            pathLength += kotlin.math.sqrt(dx * dx + dy * dy)
+        }
+    }
+    return (maxX - minX) >= 0.14f || pathLength >= 0.18f
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun LetterKeyButton(
+    display: String,
+    keyChar: String,
+    keyHeight: Dp,
+    keyShape: RoundedCornerShape,
+    keyShadowDp: Float,
+    keySurfaceColor: Color,
+    borderWidth: Float,
+    borderColor: Color,
+    textColor: Color,
+    fontSizeSp: Int,
+    modifier: Modifier = Modifier,
+    secondaryHint: String? = null,
+    hintColor: Color = textColor.copy(alpha = 0.55f),
+    onLongPress: (() -> Unit)? = null,
+    onTap: () -> Unit
+) {
+    val effectiveHeight = maxOf(keyHeight, 48.dp)
+    val chromeModifier = remember(effectiveHeight, keyShape, keyShadowDp, keySurfaceColor, borderWidth, borderColor) {
+        Modifier
+            .height(effectiveHeight)
+            .then(
+                if (keyShadowDp > 0.2f) {
+                    Modifier.shadow(keyShadowDp.dp, keyShape)
+                } else Modifier
+            )
+            .clip(keyShape)
+            .background(keySurfaceColor)
+            .then(
+                if (borderWidth > 0.05f) {
+                    Modifier.border(borderWidth.dp, borderColor, keyShape)
+                } else Modifier
+            )
+    }
+    Box(
+        modifier = modifier
+            .then(chromeModifier)
+            .combinedClickable(
+                onClick = onTap,
+                onLongClickLabel = secondaryHint?.let { "Insert $it" },
+                onLongClick = onLongPress
+            )
+            .testTag("key_$keyChar"),
+        contentAlignment = Alignment.Center
+    ) {
+        if (!secondaryHint.isNullOrEmpty()) {
+            Text(
+                text = secondaryHint,
+                color = hintColor.copy(alpha = 0.78f),
+                fontSize = 8.sp,
+                lineHeight = 10.sp,
+                fontWeight = FontWeight.Normal,
+                maxLines = 1,
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(end = 2.dp, top = 1.dp)
+                    .clearAndSetSemantics { }
+            )
+        }
+        Text(
+            text = display,
+            color = textColor,
+            fontSize = fontSizeSp.sp,
+            lineHeight = (fontSizeSp + 4).sp,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+            modifier = Modifier.padding(top = if (!secondaryHint.isNullOrEmpty()) 4.dp else 0.dp)
+        )
+    }
+}
+
+

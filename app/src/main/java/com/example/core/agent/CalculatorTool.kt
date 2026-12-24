@@ -30,7 +30,7 @@ object CalculatorTool {
 
     fun evaluate(expression: String): Result<String> {
         return runCatching {
-            val normalized = expression
+            val normalized = normalizeLocalizedDigits(expression)
                 .replace(",", "")
                 .replace("×", "*")
                 .replace("÷", "/")
@@ -68,7 +68,25 @@ object CalculatorTool {
         }
     }
 
+    private fun normalizeLocalizedDigits(input: String): String {
+        val sb = StringBuilder(input.length)
+        for (ch in input) {
+            val mapped = when (ch) {
+                in '০'..'৯' -> '0' + (ch - '০')
+                in '०'..'९' -> '0' + (ch - '०')
+                in '٠'..'٩' -> '0' + (ch - '٠')
+                in '۰'..'۹' -> '0' + (ch - '۰')
+                else -> ch
+            }
+            sb.append(mapped)
+        }
+        return sb.toString()
+    }
+
     private fun formatNumber(value: Double): String {
+        if (!value.isFinite()) {
+            throw ArithmeticException("Result is undefined or out of range")
+        }
         return if (value % 1.0 == 0.0 && value in -1e12..1e12) {
             value.toLong().toString()
         } else {
@@ -88,17 +106,32 @@ object CalculatorTool {
 
     private class Parser(private val s: String) {
         var pos = 0
+        private var depth = 0
+
+        private fun enterDepth() {
+            depth++
+            if (depth > MAX_DEPTH) throw IllegalArgumentException("Expression nesting too deep")
+        }
+
+        private fun exitDepth() {
+            depth--
+        }
 
         fun parseExpression(): Double {
-            var x = parseTerm()
-            while (pos < s.length) {
-                x = when (s[pos]) {
-                    '+' -> { pos++; x + parseTerm() }
-                    '-' -> { pos++; x - parseTerm() }
-                    else -> return x
+            enterDepth()
+            try {
+                var x = parseTerm()
+                while (pos < s.length) {
+                    x = when (s[pos]) {
+                        '+' -> { pos++; x + parseTerm() }
+                        '-' -> { pos++; x - parseTerm() }
+                        else -> return x
+                    }
                 }
+                return x
+            } finally {
+                exitDepth()
             }
-            return x
         }
 
         private fun parseTerm(): Double {
@@ -112,7 +145,12 @@ object CalculatorTool {
                         if (d == 0.0) throw ArithmeticException("Division by zero")
                         x / d
                     }
-                    '%' -> { pos++; x % parseFactor() }
+                    '%' -> {
+                        pos++
+                        val d = parseFactor()
+                        if (d == 0.0) throw ArithmeticException("Modulo by zero")
+                        x % d
+                    }
                     else -> return x
                 }
             }
@@ -120,44 +158,63 @@ object CalculatorTool {
         }
 
         private fun parseFactor(): Double {
-            if (pos < s.length && s[pos] == '+') { pos++; return parseFactor() }
-            if (pos < s.length && s[pos] == '-') { pos++; return -parseFactor() }
-            var x: Double
-            val startPos = pos
-            if (pos < s.length && s[pos] == '(') {
-                pos++
-                x = parseExpression()
-                if (pos >= s.length || s[pos] != ')') throw IllegalArgumentException("Missing ')'")
-                pos++
-            } else if (pos < s.length && (s[pos].isDigit() || s[pos] == '.')) {
-                while (pos < s.length && (s[pos].isDigit() || s[pos] == '.')) pos++
-                x = s.substring(startPos, pos).toDouble()
-            } else if (pos < s.length && s[pos].isLetter()) {
-                while (pos < s.length && s[pos].isLetter()) pos++
-                val func = s.substring(startPos, pos)
-                val arg = parseFactor()
-                x = when (func) {
-                    "sqrt" -> sqrt(arg)
-                    "sin" -> sin(Math.toRadians(arg))
-                    "cos" -> cos(Math.toRadians(arg))
-                    else -> throw IllegalArgumentException("Unknown function: $func")
+            enterDepth()
+            try {
+                if (pos < s.length && s[pos] == '+') { pos++; return parseFactor() }
+                if (pos < s.length && s[pos] == '-') { pos++; return -parseFactor() }
+                var x: Double
+                val startPos = pos
+                if (pos < s.length && s[pos] == '(') {
+                    pos++
+                    x = parseExpression()
+                    if (pos >= s.length || s[pos] != ')') throw IllegalArgumentException("Missing ')'")
+                    pos++
+                } else if (pos < s.length && (s[pos].isDigit() || s[pos] == '.')) {
+                    while (pos < s.length && (s[pos].isDigit() || s[pos] == '.')) pos++
+                    x = s.substring(startPos, pos).toDouble()
+                } else if (pos < s.length && s[pos].isLetter()) {
+                    while (pos < s.length && s[pos].isLetter()) pos++
+                    val func = s.substring(startPos, pos)
+                    val arg = parseFactor()
+                    x = when (func) {
+                        "sqrt" -> {
+                            if (arg < 0.0) throw ArithmeticException("Square root of negative number")
+                            sqrt(arg)
+                        }
+                        "sin" -> sin(Math.toRadians(arg))
+                        "cos" -> cos(Math.toRadians(arg))
+                        "tan" -> {
+                            val rad = Math.toRadians(arg)
+                            if (kotlin.math.abs(cos(rad)) < 1e-12) {
+                                throw ArithmeticException("Undefined tangent")
+                            }
+                            kotlin.math.tan(rad)
+                        }
+                        else -> throw IllegalArgumentException("Unknown function: $func")
+                    }
+                } else {
+                    throw IllegalArgumentException("Invalid syntax at position $pos")
                 }
-            } else {
-                throw IllegalArgumentException("Invalid syntax at position $pos")
-            }
-            while (pos < s.length && s[pos] == '%') {
-                val next = if (pos + 1 < s.length) s[pos + 1] else '\u0000'
-                if (next.isDigit() || next == '(' || next == '.' || next.isLetter()) {
-                    break // Binary modulo operator handled by parseTerm()
+                while (pos < s.length && s[pos] == '%') {
+                    val next = if (pos + 1 < s.length) s[pos + 1] else '\u0000'
+                    if (next.isDigit() || next == '(' || next == '.' || next.isLetter()) {
+                        break // Binary modulo operator handled by parseTerm()
+                    }
+                    pos++
+                    x /= 100.0
                 }
-                pos++
-                x /= 100.0
+                if (pos < s.length && s[pos] == '^') {
+                    pos++
+                    x = x.pow(parseFactor())
+                }
+                return x
+            } finally {
+                exitDepth()
             }
-            if (pos < s.length && s[pos] == '^') {
-                pos++
-                x = x.pow(parseFactor())
-            }
-            return x
+        }
+
+        private companion object {
+            const val MAX_DEPTH = 64
         }
     }
 }

@@ -162,14 +162,14 @@ fun BoxScope.UniversalVoiceFloatingHost(
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis
                 )
-                val targetRtl = if (uvState.activeDirection == ConversationDirection.USER_TO_OTHER) {
-                    uvState.otherLanguage.isRtl
-                } else uvState.preferredLanguage.isRtl
+                val targetLang = if (uvState.activeDirection == ConversationDirection.USER_TO_OTHER) {
+                    uvState.otherLanguage
+                } else uvState.preferredLanguage
                 CompositionLocalProvider(
-                    LocalLayoutDirection provides if (targetRtl) LayoutDirection.Rtl else LayoutDirection.Ltr
+                    LocalLayoutDirection provides if (targetLang.isRtl) LayoutDirection.Rtl else LayoutDirection.Ltr
                 ) {
                     Text(
-                        text = "${uvState.preferredLanguage.flag} ${uvState.lastTranslatedText}",
+                        text = "${targetLang.flag} ${uvState.lastTranslatedText}",
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.SemiBold,
                         color = MaterialTheme.colorScheme.onSurface,
@@ -184,17 +184,19 @@ fun BoxScope.UniversalVoiceFloatingHost(
     if (prefs.uvFloatingBubbleEnabled) {
         var offsetX by remember { mutableFloatStateOf(0f) }
         var offsetY by remember { mutableFloatStateOf(0f) }
+        val maxOffsetX = with(androidx.compose.ui.platform.LocalDensity.current) { 320.dp.toPx() }
+        val maxOffsetY = with(androidx.compose.ui.platform.LocalDensity.current) { 340.dp.toPx() }
 
         Column(
             modifier = Modifier
                 .align(Alignment.CenterEnd)
                 .padding(end = 12.dp)
                 .offset { IntOffset(offsetX.roundToInt(), offsetY.roundToInt()) }
-                .pointerInput(Unit) {
+                .pointerInput(maxOffsetX, maxOffsetY) {
                     detectDragGestures { change, dragAmount ->
                         change.consume()
-                        offsetX += dragAmount.x
-                        offsetY += dragAmount.y
+                        offsetX = (offsetX + dragAmount.x).coerceIn(-maxOffsetX, 0f)
+                        offsetY = (offsetY + dragAmount.y).coerceIn(-maxOffsetY, maxOffsetY)
                     }
                 },
             horizontalAlignment = Alignment.End,
@@ -356,66 +358,134 @@ fun UniversalVoiceHomeDialog(
                     color = MaterialTheme.colorScheme.primary
                 )
 
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    UniversalVoiceMode.entries.forEach { m ->
+                Text(
+                    "Choose Voice Mode",
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.Bold
+                )
+                FlowRow(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("uv_dialog_mode_selector"),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    UniversalVoiceScenario.primaryModes.forEach { scenario ->
                         FilterChip(
-                            selected = uvState.mode == m,
-                            onClick = { viewModel.setUniversalVoiceMode(m) },
-                            label = { Text(m.label) }
+                            selected = uvState.scenario == scenario ||
+                                (scenario == UniversalVoiceScenario.MOVIE && uvState.scenario == UniversalVoiceScenario.MOVIE_VIDEO),
+                            onClick = {
+                                val granted = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+                                viewModel.selectUvScenario(scenario, granted)
+                            },
+                            label = { Text("${scenario.emoji} ${scenario.label}") },
+                            modifier = Modifier.testTag("uv_dialog_scenario_${scenario.name.lowercase()}")
                         )
                     }
                 }
 
-                if (uvState.mode == UniversalVoiceMode.MANUAL) {
-                    Row(
+                // AUTO / MANUAL Mode Toggle
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    UniversalVoiceMode.entries.forEach { m ->
+                        FilterChip(
+                            selected = uvState.mode == m,
+                            onClick = { viewModel.setUniversalVoiceMode(m) },
+                            label = { Text(m.label, fontWeight = FontWeight.Bold) },
+                            modifier = Modifier.testTag("uv_dialog_mode_${m.name.lowercase()}")
+                        )
+                    }
+                    Text(
+                        text = if (uvState.mode == UniversalVoiceMode.AUTO) "Continuous turns" else "Step-by-step control",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+
+                // Honest Platform / DRM Capability Card (always visible for Movie/Drama/Video/Meeting/etc.)
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceContainerHighest,
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("uv_dialog_capability_card")
+                ) {
+                    Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(uvState.capability.headline, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
+                        Text(uvState.capability.detail, style = MaterialTheme.typography.bodySmall)
+                        Text(uvState.capability.recommendedAlternative, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
+                    }
+                }
+
+                // Movie / Drama / Video Output Mode Controls
+                if (uvState.scenario.isMediaScenario()) {
+                    Text("${uvState.scenario.emoji} ${uvState.scenario.label} Output", style = MaterialTheme.typography.labelLarge)
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        MovieOutputMode.entries.forEach { mode ->
+                            FilterChip(
+                                selected = prefs.uvMovieOutputMode == mode,
+                                onClick = { viewModel.setUvMovieOutputMode(mode) },
+                                label = { Text(mode.label) }
+                            )
+                        }
+                    }
+                }
+
+                // Meeting Speaker & Notes Controls
+                if (uvState.scenario == UniversalVoiceScenario.MEETING) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        OutlinedButton(
+                            onClick = { viewModel.universalVoiceEngine.rotateNextSpeaker() },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("Speaker: ${uvState.activeSpeakerLabel}")
+                        }
+                        OutlinedButton(
+                            onClick = { viewModel.universalVoiceEngine.generateMeetingSummaryNow() },
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("uv_dialog_summary_btn")
+                        ) {
+                            Text("AI Summary")
+                        }
+                    }
+                    OutlinedTextField(
+                        value = uvState.meetingNotes,
+                        onValueChange = { viewModel.universalVoiceEngine.updateMeetingNotes(it) },
+                        label = { Text("Live Meeting Notes (saved with summary)") },
+                        minLines = 2,
+                        maxLines = 4,
                         modifier = Modifier
                             .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        UniversalVoiceScenario.entries.forEach { scenario ->
-                            FilterChip(
-                                selected = uvState.scenario == scenario,
-                                onClick = {
-                                    val granted = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
-                                    viewModel.selectUvScenario(scenario, granted)
-                                    if (scenario == UniversalVoiceScenario.CAMERA_CONVERSATION) {
-                                        onOpenCameraOcrTab()
-                                    }
-                                },
-                                label = { Text("${scenario.emoji} ${scenario.label}") }
-                            )
-                        }
-                    }
-                    Surface(
-                        color = MaterialTheme.colorScheme.surfaceContainerHighest,
-                        shape = RoundedCornerShape(10.dp),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                            Text(uvState.capability.headline, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
-                            Text(uvState.capability.detail, style = MaterialTheme.typography.bodySmall)
-                            Text(uvState.capability.recommendedAlternative, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
-                        }
-                    }
-                } else {
-                    Text("Preferred Language", style = MaterialTheme.typography.labelLarge)
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        UniversalVoiceLanguages.all.take(8).forEach { lang ->
-                            FilterChip(
-                                selected = prefs.uvPreferredLanguageCode == lang.code,
-                                onClick = { viewModel.setUvPreferredLanguage(lang.code) },
-                                label = { Text("${lang.flag} ${lang.nativeName}") }
-                            )
-                        }
+                            .testTag("uv_dialog_meeting_notes")
+                    )
+                }
+
+                Text("Preferred Language", style = MaterialTheme.typography.labelLarge)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    UniversalVoiceLanguages.all.forEach { lang ->
+                        FilterChip(
+                            selected = prefs.uvPreferredLanguageCode == lang.code,
+                            onClick = { viewModel.setUvPreferredLanguage(lang.code) },
+                            label = { Text("${lang.flag} ${lang.nativeName}") }
+                        )
                     }
                 }
 
                 OutlinedTextField(
                     value = inputDraft,
                     onValueChange = { inputDraft = it },
-                    label = { Text("Speak or type phrase to translate") },
-                    modifier = Modifier.fillMaxWidth()
+                    label = { Text("Speak, paste dialogue, or type phrase to translate") },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("uv_dialog_input")
                 )
 
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
@@ -475,7 +545,13 @@ fun UniversalVoiceHomeDialog(
                             ) {
                                 Icon(Icons.Default.Mic, contentDescription = null, modifier = Modifier.size(16.dp))
                                 Spacer(Modifier.width(4.dp))
-                                Text(if (uvState.mode == UniversalVoiceMode.AUTO) "Start Auto" else "Start")
+                                Text(
+                                    when {
+                                        uvState.scenario == UniversalVoiceScenario.MEETING -> "Start Meeting"
+                                        uvState.mode == UniversalVoiceMode.AUTO -> "Start Auto"
+                                        else -> "Start"
+                                    }
+                                )
                             }
                         }
                     }
@@ -498,36 +574,50 @@ fun UniversalVoiceHomeDialog(
                     }
                 }
 
-                if (uvState.isSessionActive || uvState.isMicActive || uvState.isPaused || uvState.segments.isNotEmpty() || uvState.lastTranslatedText.isNotBlank()) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                        if (uvState.isMicActive || uvState.isAutoLoopActive) {
-                            OutlinedButton(
-                                onClick = { viewModel.universalVoiceEngine.pauseSession() },
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .testTag("uv_dialog_pause_btn")
-                            ) {
-                                Icon(Icons.Default.Pause, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Spacer(Modifier.width(4.dp))
-                                Text("Pause")
-                            }
-                        }
+                // Session Management Controls: Pause, Clear, End Session / End Meeting
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    if (uvState.isMicActive || uvState.isAutoLoopActive) {
                         OutlinedButton(
-                            onClick = { viewModel.universalVoiceEngine.clearTranscript() },
+                            onClick = { viewModel.universalVoiceEngine.pauseSession() },
                             modifier = Modifier
                                 .weight(1f)
-                                .testTag("uv_dialog_clear_btn")
+                                .testTag("uv_dialog_pause_btn")
                         ) {
-                            Text("Clear")
+                            Icon(Icons.Default.Pause, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Pause")
                         }
-                        OutlinedButton(
-                            onClick = { viewModel.universalVoiceEngine.endSession(generateSummaryIfMeeting = true) },
-                            modifier = Modifier
-                                .weight(1.1f)
-                                .testTag("uv_dialog_end_btn")
-                        ) {
-                            Text("End Session")
-                        }
+                    }
+                    OutlinedButton(
+                        onClick = { viewModel.universalVoiceEngine.clearTranscript() },
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("uv_dialog_clear_btn")
+                    ) {
+                        Text("Clear")
+                    }
+                    OutlinedButton(
+                        onClick = { viewModel.universalVoiceEngine.endSession(generateSummaryIfMeeting = true) },
+                        modifier = Modifier
+                            .weight(1.1f)
+                            .testTag("uv_dialog_end_btn")
+                    ) {
+                        Text(if (uvState.scenario == UniversalVoiceScenario.MEETING) "End Meeting" else "End Session")
+                    }
+                }
+                if (uvState.isMicActive || uvState.isAutoLoopActive || uvState.isTranslatingChunk || uvState.isGeneratingSummary) {
+                    Button(
+                        onClick = { viewModel.universalVoiceEngine.emergencyStopAll() },
+                        colors = androidx.compose.material3.ButtonDefaults.buttonColors(
+                            containerColor = MaterialTheme.colorScheme.error
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("uv_dialog_emergency_stop_btn")
+                    ) {
+                        Icon(Icons.Default.Stop, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Emergency Stop (Mic + Speech)")
                     }
                 }
 
@@ -557,9 +647,143 @@ fun UniversalVoiceHomeDialog(
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Column(modifier = Modifier.padding(10.dp)) {
-                            Text(uvState.lastOriginalText, style = MaterialTheme.typography.bodySmall)
+                            Text(
+                                "${uvState.detectedSourceLanguage.flag} ${uvState.activeSpeakerLabel}: ${uvState.lastOriginalText}",
+                                style = MaterialTheme.typography.bodySmall
+                            )
                             Spacer(Modifier.height(4.dp))
-                            Text(uvState.lastTranslatedText, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                            val previewTarget = if (uvState.activeDirection == ConversationDirection.USER_TO_OTHER) {
+                                uvState.otherLanguage
+                            } else uvState.preferredLanguage
+                            CompositionLocalProvider(
+                                LocalLayoutDirection provides if (previewTarget.isRtl) LayoutDirection.Rtl else LayoutDirection.Ltr
+                            ) {
+                                Text(
+                                    text = "${previewTarget.flag} ${uvState.lastTranslatedText}",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                            }
+                        }
+                    }
+                }
+                if (uvState.segments.isNotEmpty()) {
+                    Text("Live Transcript (${uvState.segments.size})", style = MaterialTheme.typography.labelLarge)
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceContainerLow,
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            uvState.segments.takeLast(5).forEach { seg ->
+                                Text(
+                                    text = "${seg.speakerLabel}: ${seg.translatedText}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                            }
+                        }
+                    }
+                }
+                uvState.latestSessionSummary?.let { summary ->
+                    Surface(
+                        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.65f),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("uv_dialog_meeting_summary_card")
+                    ) {
+                        Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    "${summary.scenario.emoji} ${summary.scenario.label} Summary (${summary.durationSec}s)",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                IconButton(onClick = { viewModel.universalVoiceEngine.deleteSessionHistory(summary.id) }) {
+                                    Icon(Icons.Default.Delete, contentDescription = "Delete summary", modifier = Modifier.size(18.dp))
+                                }
+                            }
+                            Text(summary.summary, style = MaterialTheme.typography.bodySmall)
+                            if (summary.keyPoints.isNotEmpty()) {
+                                Text("Key Points:", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
+                                summary.keyPoints.forEach { kp ->
+                                    Text("• $kp", style = MaterialTheme.typography.bodySmall)
+                                }
+                            }
+                            if (summary.actionItems.isNotEmpty()) {
+                                Text("Action Items:", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
+                                summary.actionItems.forEach { item ->
+                                    Text("• $item", style = MaterialTheme.typography.bodySmall)
+                                }
+                            }
+                        }
+                    }
+                }
+                if (uvState.savedSessionHistory.isNotEmpty()) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceContainerLow,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("uv_dialog_history_card")
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .padding(10.dp)
+                                .heightIn(max = 160.dp)
+                                .verticalScroll(rememberScrollState()),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    "Session History (${uvState.savedSessionHistory.size})",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                OutlinedButton(
+                                    onClick = { viewModel.universalVoiceEngine.deleteSessionHistory(null) },
+                                    modifier = Modifier.testTag("uv_dialog_history_clear_btn")
+                                ) {
+                                    Text("Clear All", fontSize = 11.sp)
+                                }
+                            }
+                            uvState.savedSessionHistory.forEach { rec ->
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            "${rec.scenario.emoji} ${rec.scenario.label} • ${rec.durationSec}s",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            rec.transcriptPreview.ifBlank { rec.summary },
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    IconButton(onClick = { viewModel.universalVoiceEngine.deleteSessionHistory(rec.id) }) {
+                                        Icon(Icons.Default.Delete, contentDescription = "Delete history item", modifier = Modifier.size(16.dp))
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -689,16 +913,50 @@ fun UniversalVoiceSettingsCard(
             }
 
             if (uvState.savedSessionHistory.isNotEmpty()) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("uv_settings_history_card")
                 ) {
-                    Text("Encrypted Sessions (${uvState.savedSessionHistory.size})", style = MaterialTheme.typography.labelLarge)
-                    OutlinedButton(onClick = { viewModel.universalVoiceEngine.deleteSessionHistory(null) }) {
-                        Icon(Icons.Default.Delete, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("Clear All")
+                    Column(
+                        modifier = Modifier
+                            .padding(10.dp)
+                            .heightIn(max = 180.dp)
+                            .verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text("Encrypted Sessions (${uvState.savedSessionHistory.size})", style = MaterialTheme.typography.labelLarge)
+                            OutlinedButton(onClick = { viewModel.universalVoiceEngine.deleteSessionHistory(null) }) {
+                                Icon(Icons.Default.Delete, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Clear All")
+                            }
+                        }
+                        uvState.savedSessionHistory.forEach { rec ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    "${rec.scenario.emoji} ${rec.scenario.label}: ${rec.transcriptPreview.ifBlank { rec.summary }}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                IconButton(onClick = { viewModel.universalVoiceEngine.deleteSessionHistory(rec.id) }) {
+                                    Icon(Icons.Default.Delete, contentDescription = "Delete session", modifier = Modifier.size(16.dp))
+                                }
+                            }
+                        }
                     }
                 }
             }

@@ -3,8 +3,14 @@ package com.example.ime
 import com.example.core.agent.CalculatorTool
 import com.example.core.ai.AiStreamEvent
 import com.example.core.ai.AiTaskKind
+import com.example.core.ai.EmailQuickIntent
 import com.example.core.ai.GeminiAiService
+import com.example.core.ai.PrivacyBlockedAiException
 import com.example.core.ai.PrivacyGuardConfig
+import com.example.core.ai.ReplyLanguageChoice
+import com.example.core.ai.ReplyStyleChoice
+import com.example.core.ai.SmartReplyContextDetector
+import com.example.core.ai.SmartReplyUiState
 import com.example.core.language.BanglishTransliterator
 import com.example.core.language.HandwritingRecognizer
 import com.example.core.language.KeyboardLayoutKind
@@ -20,13 +26,17 @@ import com.example.core.security.PrivacyAuditLog
 import com.example.core.security.SensitiveDataDetector
 import com.example.data.local.KeyboardPreferences
 import com.example.data.local.PersonalWordEntity
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeout
 import java.text.BreakIterator
 
 enum class KeyboardSubPanel {
@@ -54,44 +64,169 @@ data class KeyboardUiState(
     val sensitiveWarning: String? = null,
     val aiInlinePreview: String? = null,
     val canApplyAiPreview: Boolean = false,
+    val aiPreviewIsSmartReply: Boolean = false,
     val isAiRunning: Boolean = false,
     val handwritingCandidates: List<String> = emptyList(),
     val isPasswordProtected: Boolean = false,
     val isStructuredNoCorrectField: Boolean = false,
     val isLearningRestrictedByHost: Boolean = false,
     val hostPackageName: String = "",
-    val lastCommitLatencyMs: Long = 0L
+    val lastCommitLatencyMs: Long = 0L,
+    val lastCommitLatencyExactMs: Double? = null,
+    val measuredKeystrokeCount: Int = 0,
+    val avgCommitLatencyMs: Double? = null,
+    val perfScorePercent: Int? = null,
+    val typingWpm: Int = 0,
+    val showSmartReplyTab: Boolean = true,
+    val smartReplySourceText: String = "",
+    val smartReplyLanguage: ReplyLanguageChoice = ReplyLanguageChoice.AUTO,
+    val smartReplyStyle: ReplyStyleChoice = ReplyStyleChoice.AUTO,
+    val smartReplyIsEmail: Boolean = false,
+    val smartReplySelectedIndex: Int? = null,
+    val smartReplyState: SmartReplyUiState = SmartReplyUiState.Idle,
+    val pendingClearAllConfirm: Boolean = false
 )
 
 class KeyboardController(
     private val scope: CoroutineScope,
     private val dictionary: OfflineDictionaryEngine,
     private val geminiAiService: GeminiAiService,
+    private val onLayoutChanged: ((KeyboardLayoutKind) -> Unit)? = null,
+    private val typingSpeedTracker: TypingSpeedTracker = TypingSpeedTracker(),
     private val onLearnWord: suspend (String) -> Unit
 ) {
     private var inputBridge: InputBridge? = null
     private var currentPrefs = KeyboardPreferences()
     private var previousCommittedWord: String? = null
     private var aiJob: Job? = null
+    private var smartReplyJob: Job? = null
+    private var wpmResetJob: Job? = null
     private var hostAttachEpoch: Long = 0L
+    private var smartReplyRequestId: Long = 0L
     private var aiStartHostEpoch: Long = -1L
     private var aiSourceSnapshotText: String? = null
     private var aiStartLayout: KeyboardLayoutKind? = null
     private var pendingAutocorrectSwap: Pair<String, String>? = null
     private var lastAutocorrectSwap: Pair<String, String>? = null
+    private var lastAppliedSmartReplyText: String? = null
+    private var lastAppliedSmartReplyAtMs: Long = 0L
+    private var lastAppliedSmartReplyEpoch: Long = -1L
     private var cachedBeforeCursor: String = ""
+    private var emaLatencyMs: Double = 0.0
+    private var latencySamples: Int = 0
+
+    private data class LatencySample(
+        val displayMs: Long,
+        val exactMs: Double,
+        val emaMs: Double,
+        val scorePercent: Int
+    )
+
+    private fun recordLatencySample(elapsedNanos: Long): LatencySample {
+        val exactMs = (elapsedNanos / 1_000_000.0).coerceAtLeast(0.01)
+        val displayMs = exactMs.toLong().coerceAtLeast(1L)
+        latencySamples += 1
+        emaLatencyMs = if (latencySamples == 1) exactMs else (emaLatencyMs * 0.7) + (exactMs * 0.3)
+        // Local Kotlin keystroke-handler budget score vs 16.67ms (60 FPS budget); does NOT include GPU frame render or host IPC commit
+        val score = (((16.67 - emaLatencyMs) / 16.67) * 100.0).toInt().coerceIn(0, 100)
+        return LatencySample(displayMs, exactMs, emaLatencyMs, score)
+    }
+
+    private fun scheduleWpmIdleReset() {
+        wpmResetJob?.cancel()
+        wpmResetJob = scope.launch {
+            delay(typingSpeedTracker.idleTimeoutMs)
+            val refreshed = typingSpeedTracker.currentWpm()
+            if (_state.value.typingWpm != refreshed) {
+                _state.value = _state.value.copy(typingWpm = refreshed)
+            }
+        }
+    }
+
+    private fun recordRealTypingWpm(charCount: Int = 1): Int {
+        if (!currentPrefs.showTypingSpeedMeter) return 0
+        val wpm = typingSpeedTracker.recordTyping(charCount)
+        if (wpm > 0) {
+            scheduleWpmIdleReset()
+        }
+        return wpm
+    }
+
+    private fun recordRealBackspaceWpm(): Int {
+        if (!currentPrefs.showTypingSpeedMeter) return 0
+        val wpm = typingSpeedTracker.recordBackspace()
+        if (wpm == 0) {
+            wpmResetJob?.cancel()
+            wpmResetJob = null
+        }
+        return wpm
+    }
+
+    private fun resetTypingSpeed() {
+        wpmResetJob?.cancel()
+        wpmResetJob = null
+        typingSpeedTracker.reset()
+    }
 
     private val _state = MutableStateFlow(KeyboardUiState())
     val state: StateFlow<KeyboardUiState> = _state.asStateFlow()
 
     fun attachInputBridge(bridge: InputBridge) {
+        val previousPackage = _state.value.hostPackageName
         hostAttachEpoch++
+        smartReplyRequestId++
         aiJob?.cancel()
+        smartReplyJob?.cancel()
         aiSourceSnapshotText = null
         aiStartLayout = null
         pendingAutocorrectSwap = null
         lastAutocorrectSwap = null
+        lastAppliedSmartReplyText = null
+        lastAppliedSmartReplyAtMs = 0L
+        lastAppliedSmartReplyEpoch = -1L
+        resetTypingSpeed()
         inputBridge = bridge
+        val snapshot = bridge.getContextSnapshot()
+        cachedBeforeCursor = snapshot.textBeforeCursor.takeLast(300)
+        val noCorrectField = snapshot.isPasswordField ||
+            snapshot.isEmailField ||
+            snapshot.isNumericField ||
+            snapshot.isUriOrCodeField
+        val noLearnField = snapshot.isPasswordField || snapshot.imeNoPersonalizedLearning
+        val switchedHostApp = previousPackage.isNotEmpty() &&
+            snapshot.packageName.isNotEmpty() &&
+            previousPackage != snapshot.packageName
+        val isEmailContext = !snapshot.isPasswordField && (snapshot.isEmailAppHost || snapshot.isEmailField)
+        val clearSmartReply = snapshot.isPasswordField || switchedHostApp
+        _state.value = _state.value.copy(
+            isPasswordProtected = snapshot.isPasswordField,
+            isStructuredNoCorrectField = noCorrectField,
+            isLearningRestrictedByHost = noLearnField,
+            hostPackageName = snapshot.packageName,
+            composingWord = "",
+            aiInlinePreview = null,
+            canApplyAiPreview = false,
+            aiPreviewIsSmartReply = false,
+            pendingClearAllConfirm = false,
+            isAiRunning = false,
+            typingWpm = 0,
+            smartReplySourceText = if (clearSmartReply) "" else _state.value.smartReplySourceText,
+            smartReplyIsEmail = when {
+                snapshot.isPasswordField -> false
+                isEmailContext -> true
+                switchedHostApp -> false
+                else -> _state.value.smartReplyIsEmail
+            },
+            smartReplySelectedIndex = null,
+            smartReplyState = if (clearSmartReply) SmartReplyUiState.Idle else _state.value.smartReplyState
+        )
+        refreshSuggestions("", includeHeavyAnalysis = true)
+    }
+
+    fun currentHostAttachEpoch(): Long = hostAttachEpoch
+
+    fun refreshHostContextSnapshot() {
+        val bridge = inputBridge ?: return
         val snapshot = bridge.getContextSnapshot()
         cachedBeforeCursor = snapshot.textBeforeCursor.takeLast(300)
         val noCorrectField = snapshot.isPasswordField ||
@@ -103,16 +238,9 @@ class KeyboardController(
             isPasswordProtected = snapshot.isPasswordField,
             isStructuredNoCorrectField = noCorrectField,
             isLearningRestrictedByHost = noLearnField,
-            hostPackageName = snapshot.packageName,
-            composingWord = "",
-            aiInlinePreview = null,
-            canApplyAiPreview = false,
-            isAiRunning = false
+            hostPackageName = snapshot.packageName
         )
-        refreshSuggestions("", includeHeavyAnalysis = true)
     }
-
-    fun currentHostAttachEpoch(): Long = hostAttachEpoch
 
     fun currentDraftText(): String {
         val snap = inputBridge?.getContextSnapshot() ?: return ""
@@ -134,47 +262,84 @@ class KeyboardController(
 
     fun onFinishInputSession() {
         hostAttachEpoch++
+        smartReplyRequestId++
         aiJob?.cancel()
+        smartReplyJob?.cancel()
         aiSourceSnapshotText = null
         aiStartLayout = null
         pendingAutocorrectSwap = null
         lastAutocorrectSwap = null
+        resetTypingSpeed()
         commitComposingRaw()
         cachedBeforeCursor = ""
         _state.value = _state.value.copy(
             isAiRunning = false,
             aiInlinePreview = null,
             canApplyAiPreview = false,
-            showLanguageQuickPicker = false
+            aiPreviewIsSmartReply = false,
+            pendingClearAllConfirm = false,
+            smartReplySelectedIndex = null,
+            showLanguageQuickPicker = false,
+            typingWpm = 0
         )
     }
 
     fun updatePreferences(prefs: KeyboardPreferences, personalWords: List<PersonalWordEntity>) {
         val layoutChangedInSettings = prefs.activeLayout != currentPrefs.activeLayout
+        val meterTurnedOff = currentPrefs.showTypingSpeedMeter && !prefs.showTypingSpeedMeter
         currentPrefs = prefs
         val wordFreqs = personalWords.map { it.word to it.frequency }
         val shortcuts = personalWords.mapNotNull { w ->
             w.shortcutTrigger?.takeIf { it.isNotBlank() }?.let { it to w.word }
         }
         dictionary.setPersonalWords(wordFreqs, shortcuts)
-        if (layoutChangedInSettings) {
-            _state.value = _state.value.copy(activeLayout = prefs.activeLayout)
+        if (meterTurnedOff) {
+            resetTypingSpeed()
         }
+        _state.value = _state.value.copy(
+            activeLayout = if (layoutChangedInSettings) prefs.activeLayout else _state.value.activeLayout,
+            typingWpm = if (!prefs.showTypingSpeedMeter) 0 else _state.value.typingWpm
+        )
         refreshSuggestions(_state.value.composingWord)
     }
 
-    fun setLayout(layout: KeyboardLayoutKind) {
+    fun setLayout(layout: KeyboardLayoutKind, notifyHost: Boolean = true) {
+        val changed = _state.value.activeLayout != layout
         commitComposingRaw()
+        pendingAutocorrectSwap = null
+        lastAutocorrectSwap = null
+        if (changed) {
+            aiJob?.cancel()
+            aiJob = null
+            smartReplyJob?.cancel()
+            smartReplyJob = null
+            smartReplyRequestId++
+            resetTypingSpeed()
+        }
         _state.value = _state.value.copy(
             activeLayout = layout,
             subPanel = KeyboardSubPanel.LETTERS,
-            showLanguageQuickPicker = false
+            showLanguageQuickPicker = false,
+            isShifted = if (changed) false else _state.value.isShifted,
+            isCapsLock = if (changed) false else _state.value.isCapsLock,
+            isAiRunning = if (changed) false else _state.value.isAiRunning,
+            aiInlinePreview = if (changed) null else _state.value.aiInlinePreview,
+            canApplyAiPreview = if (changed) false else _state.value.canApplyAiPreview,
+            aiPreviewIsSmartReply = if (changed) false else _state.value.aiPreviewIsSmartReply,
+            pendingClearAllConfirm = if (changed) false else _state.value.pendingClearAllConfirm,
+            handwritingCandidates = if (changed) emptyList() else _state.value.handwritingCandidates,
+            smartReplySelectedIndex = if (changed) null else _state.value.smartReplySelectedIndex,
+            smartReplyState = if (changed && _state.value.smartReplyState is SmartReplyUiState.Loading) SmartReplyUiState.Idle else _state.value.smartReplyState,
+            typingWpm = if (changed) 0 else _state.value.typingWpm
         )
         refreshSuggestions("")
+        if (changed && notifyHost) {
+            onLayoutChanged?.invoke(layout)
+        }
     }
 
     fun selectLanguageSlot(layout: KeyboardLayoutKind) {
-        setLayout(layout)
+        setLayout(layout, notifyHost = true)
     }
 
     fun toggleLanguageQuickPicker(show: Boolean? = null) {
@@ -232,7 +397,10 @@ class KeyboardController(
         if (rawChar.isEmpty()) return
         lastAutocorrectSwap = null
         val t0 = System.nanoTime()
-        val bridge = inputBridge ?: return
+        val bridge = inputBridge ?: run {
+            showInlineStatus("INPUT_CONNECTION_UNAVAILABLE: Host text field is not active.")
+            return
+        }
         val current = _state.value
         val ch = if (current.isShifted && rawChar.length == 1 && rawChar[0].isLetter()) {
             rawChar.uppercase()
@@ -249,67 +417,160 @@ class KeyboardController(
                 bridge.commitText(ch)
                 cachedBeforeCursor = (cachedBeforeCursor + ch).takeLast(300)
                 val nextShift = if (current.isShifted && !current.isCapsLock) false else current.isShifted
-                val latencyMs = ((System.nanoTime() - t0) / 1_000_000L).coerceAtLeast(1L)
+                val sample = recordLatencySample(System.nanoTime() - t0)
+                val liveWpm = recordRealTypingWpm(ch.length)
                 _state.value = current.copy(
                     composingWord = "",
                     isShifted = nextShift,
                     suggestions = emptyList(),
-                    lastCommitLatencyMs = latencyMs
+                    lastCommitLatencyMs = sample.displayMs,
+                    lastCommitLatencyExactMs = sample.exactMs,
+                    measuredKeystrokeCount = latencySamples,
+                    avgCommitLatencyMs = sample.emaMs,
+                    perfScorePercent = sample.scorePercent,
+                    typingWpm = liveWpm
                 )
             } else {
                 bridge.setComposingText(nextComposing)
                 val nextShift = if (current.isShifted && !current.isCapsLock) false else current.isShifted
-                val nextSuggestions = dictionary.suggestForPrefix(nextComposing, current.activeLayout, limit = 3)
-                val latencyMs = ((System.nanoTime() - t0) / 1_000_000L).coerceAtLeast(1L)
+                val suggestionLimit = if (currentPrefs.performanceModeEnabled) 2 else 3
+                val nextSuggestions = if (!currentPrefs.suggestionsEnabled) {
+                    emptyList()
+                } else {
+                    dictionary.suggestForPrefix(
+                        prefix = nextComposing,
+                        layout = current.activeLayout,
+                        limit = suggestionLimit,
+                        allowFuzzy = !currentPrefs.performanceModeEnabled
+                    )
+                }
+                val sample = recordLatencySample(System.nanoTime() - t0)
+                val liveWpm = recordRealTypingWpm(ch.length)
                 // Single atomic state update per keystroke — zero cross-process IPC on typing hot path
                 _state.value = current.copy(
                     composingWord = nextComposing,
                     isShifted = nextShift,
                     suggestions = nextSuggestions,
-                    lastCommitLatencyMs = latencyMs
+                    lastCommitLatencyMs = sample.displayMs,
+                    lastCommitLatencyExactMs = sample.exactMs,
+                    measuredKeystrokeCount = latencySamples,
+                    avgCommitLatencyMs = sample.emaMs,
+                    perfScorePercent = sample.scorePercent,
+                    typingWpm = liveWpm
                 )
             }
         } else {
-            commitComposingSmart()
+            val committed = commitComposingSmartInternal()
             bridge.commitText(ch)
-            cachedBeforeCursor = (cachedBeforeCursor + ch).takeLast(300)
-            val latencyMs = ((System.nanoTime() - t0) / 1_000_000L).coerceAtLeast(1L)
-            _state.value = _state.value.copy(lastCommitLatencyMs = latencyMs)
-            refreshSuggestions("", includeHeavyAnalysis = true)
-            inspectContextPrivacy()
+            val newBefore = ((if (committed != null) cachedBeforeCursor else cachedBeforeCursor) + ch).takeLast(300)
+            cachedBeforeCursor = newBefore
+            val sample = recordLatencySample(System.nanoTime() - t0)
+            val liveWpm = recordRealTypingWpm(ch.length)
+            // Single atomic state emission (was 4 separate emissions per punctuation keystroke!)
+            val base = _state.value
+            val perfMode = currentPrefs.performanceModeEnabled
+            val nextSuggestions = if (base.isPasswordProtected || !currentPrefs.suggestionsEnabled || perfMode) {
+                emptyList()
+            } else {
+                dictionary.predictNextWords(previousCommittedWord.orEmpty(), base.activeLayout, newBefore)
+            }
+            val assessment = SensitiveDataDetector.inspect(newBefore)
+            _state.value = base.copy(
+                composingWord = "",
+                suggestions = nextSuggestions,
+                contextualEmojis = if (!perfMode && !base.isPasswordProtected) dictionary.suggestContextualEmojis(newBefore) else base.contextualEmojis,
+                languageDetection = if (!perfMode && !base.isPasswordProtected) LanguageDetector.detect(newBefore) else base.languageDetection,
+                sensitiveWarning = if (assessment.hasSensitiveData) "Sensitive: ${assessment.categories.joinToString { it.label }}" else null,
+                lastCommitLatencyMs = sample.displayMs,
+                lastCommitLatencyExactMs = sample.exactMs,
+                measuredKeystrokeCount = latencySamples,
+                avgCommitLatencyMs = sample.emaMs,
+                perfScorePercent = sample.scorePercent,
+                typingWpm = liveWpm
+            )
         }
     }
 
     fun onSpaceTap() {
-        val bridge = inputBridge ?: return
+        val bridge = inputBridge ?: run {
+            showInlineStatus("INPUT_CONNECTION_UNAVAILABLE: Host text field is not active.")
+            return
+        }
+        val t0 = System.nanoTime()
         val current = _state.value
         lastAutocorrectSwap = null
         pendingAutocorrectSwap = null
         if (current.composingWord.isNotEmpty()) {
-            if (current.composingWord.startsWith("/calc=")) {
-                val expr = current.composingWord.removePrefix("/calc=")
+            if (current.composingWord.startsWith("/calc=", ignoreCase = true)) {
+                val expr = current.composingWord.substring(6)
                 val res = CalculatorTool.evaluate(expr).getOrNull()
                 if (res != null) {
-                    bridge.commitText("$res ")
-                    _state.value = current.copy(composingWord = "")
-                    refreshSuggestions("")
+                    val inserted = "$res "
+                    bridge.commitText(inserted)
+                    cachedBeforeCursor = (cachedBeforeCursor + inserted).takeLast(300)
+                    val sample = recordLatencySample(System.nanoTime() - t0)
+                    val liveWpm = recordRealTypingWpm(1)
+                    val nextSuggestions = if (current.isPasswordProtected || currentPrefs.performanceModeEnabled) {
+                        emptyList()
+                    } else {
+                        dictionary.predictNextWords(previousCommittedWord.orEmpty(), current.activeLayout, cachedBeforeCursor)
+                    }
+                    _state.value = current.copy(
+                        composingWord = "",
+                        suggestions = nextSuggestions,
+                        lastCommitLatencyMs = sample.displayMs,
+                        lastCommitLatencyExactMs = sample.exactMs,
+                        measuredKeystrokeCount = latencySamples,
+                        avgCommitLatencyMs = sample.emaMs,
+                        perfScorePercent = sample.scorePercent,
+                        typingWpm = liveWpm
+                    )
                     return
                 }
             }
-            commitComposingSmart()
+            commitComposingSmartInternal()
         }
         bridge.commitText(" ")
-        cachedBeforeCursor = (cachedBeforeCursor + " ").takeLast(300)
+        val newBefore = (cachedBeforeCursor + " ").takeLast(300)
+        cachedBeforeCursor = newBefore
         pendingAutocorrectSwap?.let { (orig, resolved) ->
             lastAutocorrectSwap = orig to "$resolved "
             pendingAutocorrectSwap = null
         }
-        refreshSuggestions("", includeHeavyAnalysis = true)
-        inspectContextPrivacy()
+        val sample = recordLatencySample(System.nanoTime() - t0)
+        val liveWpm = recordRealTypingWpm(1)
+        val base = _state.value
+        val perfMode = currentPrefs.performanceModeEnabled
+        val nextSuggestions = if (base.isPasswordProtected || !currentPrefs.suggestionsEnabled || perfMode) {
+            emptyList()
+        } else {
+            dictionary.predictNextWords(previousCommittedWord.orEmpty(), base.activeLayout, newBefore)
+        }
+        val assessment = SensitiveDataDetector.inspect(newBefore)
+        _state.value = base.copy(
+            composingWord = "",
+            suggestions = nextSuggestions,
+            contextualEmojis = if (!perfMode && !base.isPasswordProtected) dictionary.suggestContextualEmojis(newBefore) else base.contextualEmojis,
+            languageDetection = if (!perfMode && !base.isPasswordProtected) LanguageDetector.detect(newBefore) else base.languageDetection,
+            sensitiveWarning = if (assessment.hasSensitiveData) "Sensitive: ${assessment.categories.joinToString { it.label }}" else null,
+            lastCommitLatencyMs = sample.displayMs,
+            lastCommitLatencyExactMs = sample.exactMs,
+            measuredKeystrokeCount = latencySamples,
+            avgCommitLatencyMs = sample.emaMs,
+            perfScorePercent = sample.scorePercent,
+            typingWpm = liveWpm
+        )
     }
 
-    fun onBackspaceTap(fastRepeat: Boolean = false) {
-        val bridge = inputBridge ?: return
+    /**
+     * Deletes one grapheme/mark/selection unit. Returns true if something was deleted,
+     * or false when safely stopped at start-of-field / empty field (no wasted IPC).
+     */
+    fun onBackspaceTap(fastRepeat: Boolean = false): Boolean {
+        val bridge = inputBridge ?: run {
+            showInlineStatus("INPUT_CONNECTION_UNAVAILABLE: Host text field is not active.")
+            return false
+        }
         val current = _state.value
         if (current.composingWord.isNotEmpty()) {
             lastAutocorrectSwap = null
@@ -322,23 +583,50 @@ class KeyboardController(
                 bridge.setComposingText(trimmed)
             }
             if (fastRepeat) {
-                _state.value = current.copy(composingWord = trimmed)
+                _state.value = current.copy(composingWord = trimmed, typingWpm = recordRealBackspaceWpm())
             } else {
-                val nextSuggestions = if (trimmed.isNotEmpty()) {
-                    dictionary.suggestForPrefix(trimmed, current.activeLayout, limit = 3)
+                val nextSuggestions = if (!currentPrefs.suggestionsEnabled || current.isPasswordProtected) {
+                    emptyList()
+                } else if (trimmed.isNotEmpty()) {
+                    dictionary.suggestForPrefix(
+                        prefix = trimmed,
+                        layout = current.activeLayout,
+                        limit = if (currentPrefs.performanceModeEnabled) 2 else 3,
+                        allowFuzzy = !currentPrefs.performanceModeEnabled
+                    )
                 } else {
                     dictionary.predictNextWords(previousCommittedWord.orEmpty(), current.activeLayout, cachedBeforeCursor)
                 }
                 _state.value = current.copy(
                     composingWord = trimmed,
-                    suggestions = if (current.isPasswordProtected) emptyList() else nextSuggestions
+                    suggestions = nextSuggestions,
+                    typingWpm = recordRealBackspaceWpm()
                 )
             }
+            return true
         } else {
-            val before = if (cachedBeforeCursor.isNotEmpty() || fastRepeat) {
+            // Selection delete takes precedence on single tap
+            if (!fastRepeat && bridge.deleteSelection()) {
+                lastAutocorrectSwap = null
+                cachedBeforeCursor = bridge.getContextSnapshot().textBeforeCursor.takeLast(300)
+                if (cachedBeforeCursor.isEmpty()) resetTypingSpeed()
+                _state.value = _state.value.copy(typingWpm = if (cachedBeforeCursor.isEmpty()) 0 else recordRealBackspaceWpm())
+                refreshSuggestions("", includeHeavyAnalysis = false)
+                inspectContextPrivacy()
+                return true
+            }
+            val before = if (cachedBeforeCursor.isNotEmpty()) {
                 cachedBeforeCursor
             } else {
+                // Re-sync once when cache drains (handles >300-char hold delete & empty-field stop)
                 bridge.getContextSnapshot().textBeforeCursor.also { cachedBeforeCursor = it.takeLast(300) }
+            }
+            if (before.isEmpty()) {
+                lastAutocorrectSwap = null
+                resetTypingSpeed()
+                if (_state.value.typingWpm != 0) _state.value = _state.value.copy(typingWpm = 0)
+                // Safe empty stop — never fire wasted deleteSurrounding(1, 0) IPC at cursor index 0!
+                return false
             }
             val swap = if (fastRepeat) null else lastAutocorrectSwap
             if (swap != null && before.endsWith(swap.second)) {
@@ -348,16 +636,25 @@ class KeyboardController(
                 cachedBeforeCursor = (before.dropLast(swap.second.length) + swap.first).takeLast(300)
                 refreshSuggestions("", includeHeavyAnalysis = false)
                 inspectContextPrivacy()
-                return
+                return true
             }
             lastAutocorrectSwap = null
-            val deleteUnits = if (before.isNotEmpty()) trailingDeletionCodeUnitCount(before) else 1
+            val deleteUnits = trailingDeletionCodeUnitCount(before).coerceAtMost(before.length)
             bridge.deleteSurrounding(deleteUnits, 0)
-            cachedBeforeCursor = if (before.length >= deleteUnits) before.dropLast(deleteUnits) else ""
+            cachedBeforeCursor = before.dropLast(deleteUnits)
+            val nextWpm = if (cachedBeforeCursor.isEmpty()) {
+                resetTypingSpeed(); 0
+            } else {
+                recordRealBackspaceWpm()
+            }
+            if (_state.value.typingWpm != nextWpm) {
+                _state.value = _state.value.copy(typingWpm = nextWpm)
+            }
             if (!fastRepeat) {
                 refreshSuggestions("", includeHeavyAnalysis = false)
                 inspectContextPrivacy()
             }
+            return true
         }
     }
 
@@ -380,6 +677,12 @@ class KeyboardController(
             refreshSuggestions("", includeHeavyAnalysis = false)
             return
         }
+        if (bridge.deleteSelection()) {
+            cachedBeforeCursor = bridge.getContextSnapshot().textBeforeCursor.takeLast(300)
+            refreshSuggestions("", includeHeavyAnalysis = true)
+            inspectContextPrivacy()
+            return
+        }
         val before = bridge.getContextSnapshot().textBeforeCursor
         if (before.isEmpty()) {
             cachedBeforeCursor = ""
@@ -388,9 +691,29 @@ class KeyboardController(
         var idx = before.length
         while (idx > 0 && before[idx - 1].isWhitespace()) idx--
         while (idx > 0 && !before[idx - 1].isWhitespace()) idx--
-        val deleteCount = (before.length - idx).coerceAtLeast(1)
+        // Never split a surrogate pair or ZWJ sequence at the word boundary
+        if (idx > 0 && idx < before.length && Character.isLowSurrogate(before[idx]) && Character.isHighSurrogate(before[idx - 1])) {
+            idx--
+        }
+        while (idx > 0 && before[idx - 1] == '\u200D') {
+            idx--
+            if (idx > 0 && Character.isLowSurrogate(before[idx - 1]) && idx >= 2 && Character.isHighSurrogate(before[idx - 2])) {
+                idx -= 2
+            } else if (idx > 0) {
+                idx--
+            }
+        }
+        val deleteCount = (before.length - idx).coerceIn(1, before.length)
         bridge.deleteSurrounding(deleteCount, 0)
         cachedBeforeCursor = before.dropLast(deleteCount).takeLast(300)
+        val nextWpm = if (cachedBeforeCursor.isEmpty()) {
+            resetTypingSpeed(); 0
+        } else {
+            var updated = 0
+            repeat(deleteCount.coerceAtMost(32)) { updated = recordRealBackspaceWpm() }
+            updated
+        }
+        _state.value = _state.value.copy(typingWpm = nextWpm)
         refreshSuggestions("", includeHeavyAnalysis = true)
         inspectContextPrivacy()
     }
@@ -411,11 +734,18 @@ class KeyboardController(
     }
 
     fun onEnterTap() {
+        val bridge = inputBridge ?: run {
+            showInlineStatus("INPUT_CONNECTION_UNAVAILABLE: Host text field is not active.")
+            return
+        }
         lastAutocorrectSwap = null
         commitComposingSmart()
-        inputBridge?.performEnter()
+        bridge.performEnter()
         cachedBeforeCursor = (cachedBeforeCursor + "\n").takeLast(300)
+        val liveWpm = recordRealTypingWpm(1)
+        _state.value = _state.value.copy(typingWpm = liveWpm)
         refreshSuggestions("", includeHeavyAnalysis = true)
+        inspectContextPrivacy()
     }
 
     fun onSuggestionTap(word: String) {
@@ -431,6 +761,7 @@ class KeyboardController(
     }
 
     fun onSwipeCompleted(points: List<SwipePoint>) {
+        if (!currentPrefs.swipeTypingEnabled) return
         val bridge = inputBridge ?: return
         if (_state.value.isPasswordProtected) return
         val candidates = SwipeGestureDecoder.decodePath(points, dictionary, _state.value.activeLayout)
@@ -445,9 +776,11 @@ class KeyboardController(
             cachedBeforeCursor = (cachedBeforeCursor + "$best ").takeLast(300)
             learnIfAllowed(best)
             previousCommittedWord = best
+            val liveWpm = recordRealTypingWpm(best.length + 1)
             _state.value = _state.value.copy(
                 suggestions = candidates,
-                composingWord = ""
+                composingWord = "",
+                typingWpm = liveWpm
             )
         }
     }
@@ -466,10 +799,19 @@ class KeyboardController(
     }
 
     fun commitTextDirect(text: String) {
+        val bridge = inputBridge ?: return
         lastAutocorrectSwap = null
+        val hadPendingComposing = _state.value.composingWord.isNotEmpty()
         commitComposingRaw()
-        inputBridge?.commitText(text)
-        cachedBeforeCursor = (cachedBeforeCursor + text).takeLast(300)
+        val needsBoundarySpace = hadPendingComposing &&
+            text.isNotEmpty() &&
+            !text.first().isWhitespace() &&
+            cachedBeforeCursor.isNotEmpty() &&
+            !cachedBeforeCursor.last().isWhitespace() &&
+            text.first() !in charArrayOf(',', '.', '!', '?', ';', ':', ')', ']', '}', '।', '،', '؛', '؟')
+        val toInsert = if (needsBoundarySpace) " $text" else text
+        bridge.commitText(toInsert)
+        cachedBeforeCursor = (cachedBeforeCursor + toInsert).takeLast(300)
         refreshSuggestions("", includeHeavyAnalysis = true)
         inspectContextPrivacy()
     }
@@ -524,6 +866,14 @@ class KeyboardController(
             _state.value = _state.value.copy(
                 isAiRunning = false,
                 aiInlinePreview = "Blocked: AI actions are disabled in password fields.",
+                canApplyAiPreview = false
+            )
+            return
+        }
+        if (actionType == "Translate" && !currentPrefs.translationEnabled) {
+            _state.value = _state.value.copy(
+                isAiRunning = false,
+                aiInlinePreview = "Translation is turned OFF in Settings.",
                 canApplyAiPreview = false
             )
             return
@@ -619,7 +969,9 @@ class KeyboardController(
     ) {
         val guard = PrivacyGuardConfig(
             allowCloudAi = currentPrefs.isCloudAiPermitted(),
-            incognitoMode = currentPrefs.incognitoMode || isPasswordField,
+            incognitoMode = currentPrefs.incognitoMode ||
+                currentPrefs.operatingMode == UserOperatingMode.PRIVATE ||
+                isPasswordField,
             autoBlockSensitiveData = currentPrefs.autoBlockSensitiveData
         )
 
@@ -691,7 +1043,8 @@ class KeyboardController(
         _state.value = _state.value.copy(
             isAiRunning = false,
             aiInlinePreview = text,
-            canApplyAiPreview = canApply && !_state.value.isPasswordProtected
+            canApplyAiPreview = canApply && !_state.value.isPasswordProtected,
+            aiPreviewIsSmartReply = false
         )
         return true
     }
@@ -700,29 +1053,344 @@ class KeyboardController(
         _state.value = _state.value.copy(
             isAiRunning = false,
             aiInlinePreview = message,
-            canApplyAiPreview = false
+            canApplyAiPreview = false,
+            aiPreviewIsSmartReply = false,
+            pendingClearAllConfirm = false
         )
+    }
+
+    fun requestClearAllConfirmation() {
+        aiJob?.cancel()
+        _state.value = _state.value.copy(
+            isAiRunning = false,
+            aiInlinePreview = "Clear all text in this input field?",
+            canApplyAiPreview = false,
+            aiPreviewIsSmartReply = false,
+            pendingClearAllConfirm = true
+        )
+    }
+
+    fun confirmPendingClearAll(): Boolean {
+        val bridge = inputBridge ?: run {
+            showInlineStatus("INPUT_CONNECTION_UNAVAILABLE: Host text field is not active.")
+            return false
+        }
+        bridge.finishComposing()
+        val selectedAll = bridge.selectAllText()
+        if (selectedAll) {
+            bridge.commitText("")
+        } else {
+            val snap = bridge.getContextSnapshot()
+            if (snap.textBeforeCursor.isNotEmpty() || snap.textAfterCursor.isNotEmpty()) {
+                bridge.deleteSurrounding(snap.textBeforeCursor.length, snap.textAfterCursor.length)
+            }
+        }
+        cachedBeforeCursor = ""
+        pendingAutocorrectSwap = null
+        lastAutocorrectSwap = null
+        resetTypingSpeed()
+        _state.value = _state.value.copy(
+            composingWord = "",
+            isAiRunning = false,
+            aiInlinePreview = "Cleared input field.",
+            canApplyAiPreview = false,
+            aiPreviewIsSmartReply = false,
+            pendingClearAllConfirm = false,
+            typingWpm = 0
+        )
+        refreshSuggestions("", includeHeavyAnalysis = true)
+        return true
     }
 
     fun dismissAiPreview() {
         aiJob?.cancel()
+        if (_state.value.aiPreviewIsSmartReply) {
+            smartReplyRequestId++
+        }
         _state.value = _state.value.copy(
             isAiRunning = false,
             aiInlinePreview = null,
-            canApplyAiPreview = false
+            canApplyAiPreview = false,
+            aiPreviewIsSmartReply = false,
+            pendingClearAllConfirm = false
         )
     }
 
-    private fun commitComposingSmart() {
-        val bridge = inputBridge ?: return
+    fun setShowSmartReplyTab(show: Boolean) {
+        _state.value = _state.value.copy(showSmartReplyTab = show)
+    }
+
+    fun setSmartReplySourceText(text: String, resetEmailMode: Boolean = false) {
+        val isEmailApp = !_state.value.isPasswordProtected && SmartReplyContextDetector.isEmailHostApp(_state.value.hostPackageName)
+        val looksEmail = SmartReplyContextDetector.looksLikeEmail(text)
+        val nextIsEmail = when {
+            _state.value.isPasswordProtected -> false
+            text.isBlank() -> isEmailApp
+            resetEmailMode -> looksEmail || isEmailApp
+            else -> _state.value.smartReplyIsEmail || looksEmail || isEmailApp
+        }
+        _state.value = _state.value.copy(
+            smartReplySourceText = text.take(2000),
+            smartReplyIsEmail = nextIsEmail,
+            smartReplySelectedIndex = null
+        )
+    }
+
+    fun setSmartReplyLanguage(choice: ReplyLanguageChoice) {
+        val changed = _state.value.smartReplyLanguage != choice
+        _state.value = _state.value.copy(smartReplyLanguage = choice)
+        if (changed && _state.value.smartReplySourceText.isNotBlank() &&
+            (_state.value.smartReplyState is SmartReplyUiState.Success || _state.value.smartReplyState is SmartReplyUiState.Error)
+        ) {
+            generateSmartReplies()
+        }
+    }
+
+    fun setSmartReplyStyle(choice: ReplyStyleChoice) {
+        val changed = _state.value.smartReplyStyle != choice
+        _state.value = _state.value.copy(smartReplyStyle = choice)
+        if (changed && _state.value.smartReplySourceText.isNotBlank() &&
+            (_state.value.smartReplyState is SmartReplyUiState.Success || _state.value.smartReplyState is SmartReplyUiState.Error)
+        ) {
+            generateSmartReplies()
+        }
+    }
+
+    fun setSmartReplyEmailMode(isEmail: Boolean) {
+        _state.value = _state.value.copy(smartReplyIsEmail = isEmail)
+    }
+
+    fun loadAuthorizedContextForSmartReply(clipboardText: String?): Boolean {
+        val isIncognitoOrPrivate = currentPrefs.incognitoMode || currentPrefs.operatingMode == UserOperatingMode.PRIVATE
+        val clipDecision = SensitiveDataDetector.evaluateSmartReplyClipboard(
+            rawText = clipboardText,
+            isPasswordField = _state.value.isPasswordProtected,
+            isIncognitoOrPrivate = isIncognitoOrPrivate,
+            isMarkedSensitiveByOs = false,
+            autoBlockSensitiveData = currentPrefs.autoBlockSensitiveData
+        )
+        if (clipDecision is com.example.core.security.ClipboardPrivacyDecision.Blocked) {
+            _state.value = _state.value.copy(
+                smartReplySourceText = "",
+                smartReplyState = SmartReplyUiState.Blocked(clipDecision.reason)
+            )
+            return false
+        }
+        val allowedClip = (clipDecision as? com.example.core.security.ClipboardPrivacyDecision.Allowed)?.text
+        val fieldDraft = currentDraftText()
+        val chosen = allowedClip ?: fieldDraft
+        if (chosen.isBlank()) {
+            _state.value = _state.value.copy(
+                smartReplyState = SmartReplyUiState.Error(
+                    "EMPTY_MESSAGE_CONTEXT: Select, Share or Paste the message text to generate Smart Reply."
+                )
+            )
+            return false
+        }
+        setSmartReplySourceText(chosen, resetEmailMode = true)
+        _state.value = _state.value.copy(smartReplyState = SmartReplyUiState.Idle)
+        return true
+    }
+
+    fun selectSmartReplyForPreview(index: Int) {
+        val success = _state.value.smartReplyState as? SmartReplyUiState.Success ?: return
+        val option = success.response.replies.getOrNull(index) ?: return
+        aiStartHostEpoch = hostAttachEpoch
+        aiSourceSnapshotText = currentDraftText()
+        aiStartLayout = _state.value.activeLayout
+        _state.value = _state.value.copy(
+            smartReplySelectedIndex = index,
+            aiInlinePreview = option.text,
+            canApplyAiPreview = !_state.value.isPasswordProtected,
+            aiPreviewIsSmartReply = true,
+            isAiRunning = false
+        )
+    }
+
+    fun applySmartReplyText(replyText: String): Boolean {
+        val clean = replyText.trim()
+        if (clean.isEmpty()) return false
+        if (_state.value.isPasswordProtected) {
+            showInlineStatus("Blocked: Smart Reply cannot be inserted into password fields.")
+            return false
+        }
+        if (_state.value.aiPreviewIsSmartReply && aiStartHostEpoch != -1L && aiStartHostEpoch != hostAttachEpoch) {
+            showInlineStatus("Input field changed — canceled stale Smart Reply apply.")
+            return false
+        }
+        val nowMs = System.currentTimeMillis()
+        if (lastAppliedSmartReplyEpoch == hostAttachEpoch &&
+            lastAppliedSmartReplyText == clean &&
+            (nowMs - lastAppliedSmartReplyAtMs) in 0L..1_200L
+        ) {
+            return false
+        }
+        val bridge = inputBridge ?: run {
+            showInlineStatus("INPUT_CONNECTION_UNAVAILABLE: Host text field is not active.")
+            return false
+        }
+        // Preserve any active composing text & existing draft; insert smart word-boundary spacing for Unicode/Bangla/Arabic/English/emoji
+        bridge.finishComposing()
+        val before = runCatching { bridge.getContextSnapshot().textBeforeCursor }.getOrNull() ?: cachedBeforeCursor
+        val needsLeadingSpace = before.isNotEmpty() &&
+            !before.last().isWhitespace() &&
+            before.last() !in charArrayOf('(', '[', '{', '"', '\'', '“', '‘', '/', '-', '—', '।') &&
+            clean.first() !in charArrayOf(',', '.', '!', '?', ';', ':', ')', ']', '}', '।', '،', '؛', '؟')
+        val textToInsert = if (needsLeadingSpace) " $clean" else clean
+        bridge.commitText(textToInsert)
+        lastAppliedSmartReplyText = clean
+        lastAppliedSmartReplyAtMs = nowMs
+        lastAppliedSmartReplyEpoch = hostAttachEpoch
+        aiStartHostEpoch = -1L
+        cachedBeforeCursor = (before + textToInsert).takeLast(300)
+        _state.value = _state.value.copy(
+            composingWord = "",
+            aiInlinePreview = null,
+            canApplyAiPreview = false,
+            aiPreviewIsSmartReply = false,
+            pendingClearAllConfirm = false,
+            smartReplySelectedIndex = null
+        )
+        refreshSuggestions("", includeHeavyAnalysis = true)
+        inspectContextPrivacy()
+        return true
+    }
+
+    fun cancelSmartReplyRequest() {
+        smartReplyRequestId++
+        smartReplyJob?.cancel()
+        smartReplyJob = null
+        if (_state.value.smartReplyState is SmartReplyUiState.Loading) {
+            _state.value = _state.value.copy(
+                smartReplyState = SmartReplyUiState.Idle,
+                smartReplySelectedIndex = null
+            )
+        }
+    }
+
+    fun clearSmartReply() {
+        smartReplyRequestId++
+        smartReplyJob?.cancel()
+        smartReplyJob = null
+        val clearPreview = _state.value.aiPreviewIsSmartReply
+        _state.value = _state.value.copy(
+            smartReplySourceText = "",
+            smartReplySelectedIndex = null,
+            smartReplyState = SmartReplyUiState.Idle,
+            aiInlinePreview = if (clearPreview) null else _state.value.aiInlinePreview,
+            canApplyAiPreview = if (clearPreview) false else _state.value.canApplyAiPreview,
+            aiPreviewIsSmartReply = if (clearPreview) false else _state.value.aiPreviewIsSmartReply
+        )
+    }
+
+    fun generateSmartReplies(
+        incomingOverride: String? = null,
+        emailIntent: EmailQuickIntent? = null
+    ) {
+        if (!currentPrefs.smartReplyEnabled) {
+            _state.value = _state.value.copy(
+                smartReplyState = SmartReplyUiState.Blocked(
+                    "Smart Reply is turned OFF in Settings."
+                )
+            )
+            return
+        }
+        if (_state.value.isPasswordProtected) {
+            _state.value = _state.value.copy(
+                smartReplyState = SmartReplyUiState.Blocked(
+                    "Blocked: Smart Reply is disabled in password fields."
+                )
+            )
+            return
+        }
+        val rawIncoming = (incomingOverride ?: _state.value.smartReplySourceText)
+            .trim()
+            .ifBlank { currentDraftText() }
+        if (rawIncoming.isBlank()) {
+            _state.value = _state.value.copy(
+                smartReplyState = SmartReplyUiState.Error(
+                    "EMPTY_MESSAGE_CONTEXT: Select, Share or Paste the message text to generate Smart Reply."
+                )
+            )
+            return
+        }
+        val isEmailApp = SmartReplyContextDetector.isEmailHostApp(_state.value.hostPackageName)
+        val isEmail = _state.value.smartReplyIsEmail || emailIntent != null || isEmailApp || SmartReplyContextDetector.looksLikeEmail(rawIncoming)
+        val langChoice = _state.value.smartReplyLanguage
+        val styleChoice = _state.value.smartReplyStyle
+        val guard = PrivacyGuardConfig(
+            allowCloudAi = currentPrefs.isCloudAiPermitted(),
+            incognitoMode = currentPrefs.incognitoMode ||
+                currentPrefs.operatingMode == UserOperatingMode.PRIVATE ||
+                _state.value.isPasswordProtected,
+            autoBlockSensitiveData = currentPrefs.autoBlockSensitiveData
+        )
+        val capturedEpoch = hostAttachEpoch
+        val capturedRequestId = ++smartReplyRequestId
+        smartReplyJob?.cancel()
+        smartReplyJob = scope.launch(Dispatchers.Main) {
+            _state.value = _state.value.copy(
+                smartReplySourceText = rawIncoming,
+                smartReplyIsEmail = isEmail,
+                smartReplySelectedIndex = null,
+                smartReplyState = SmartReplyUiState.Loading
+            )
+            val kbLangHint = currentPrefs.preferredLanguageLabel(_state.value.activeLayout)
+            val result = try {
+                withTimeout(38_000L) {
+                    geminiAiService.generateSmartReplies(
+                        incomingMessage = rawIncoming,
+                        isEmailContext = isEmail,
+                        languageChoice = langChoice,
+                        styleChoice = styleChoice,
+                        emailIntent = emailIntent,
+                        guard = guard,
+                        keyboardLanguageHint = kbLangHint
+                    )
+                }
+            } catch (toe: TimeoutCancellationException) {
+                Result.failure(IllegalStateException("Smart Reply timed out. Please retry."))
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                Result.failure(t)
+            }
+            if (hostAttachEpoch != capturedEpoch ||
+                smartReplyRequestId != capturedRequestId ||
+                _state.value.isPasswordProtected
+            ) return@launch
+            _state.value = _state.value.copy(
+                smartReplyState = result.fold(
+                    onSuccess = { SmartReplyUiState.Success(it) },
+                    onFailure = { err ->
+                        if (err is PrivacyBlockedAiException) {
+                            SmartReplyUiState.Blocked(err.message ?: "Blocked by privacy controls.")
+                        } else {
+                            SmartReplyUiState.Error(err.message ?: "Smart Reply generation failed.")
+                        }
+                    }
+                )
+            )
+        }
+    }
+
+    private fun commitComposingSmartInternal(): String? {
+        val bridge = inputBridge ?: return null
         val word = _state.value.composingWord
-        if (word.isEmpty()) return
+        if (word.isEmpty()) return null
 
         val layout = _state.value.activeLayout
         val fieldSuppressesAutocorrect = _state.value.isStructuredNoCorrectField ||
             (currentPrefs.operatingMode == UserOperatingMode.DEVELOPER && layout == KeyboardLayoutKind.ENGLISH_QWERTY)
-        val autocorrectAllowed = !fieldSuppressesAutocorrect && currentPrefs.isAutocorrectEnabledFor(layout)
-        val resolved = dictionary.resolveShortcut(word) ?: when (layout) {
+        val autocorrectAllowed = !fieldSuppressesAutocorrect &&
+            currentPrefs.autocorrectEnabled &&
+            currentPrefs.isAutocorrectEnabledFor(layout)
+        val shortcutExpansion = if (_state.value.isStructuredNoCorrectField || _state.value.isPasswordProtected) {
+            null
+        } else {
+            dictionary.resolveShortcut(word)
+        }
+        val resolved = shortcutExpansion ?: when (layout) {
             KeyboardLayoutKind.BANGLA_PHONETIC ->
                 if (_state.value.isStructuredNoCorrectField) word else BanglishTransliterator.transliterateWord(word)
             KeyboardLayoutKind.BANGLISH_HYBRID,
@@ -745,7 +1413,14 @@ class KeyboardController(
         }
         learnIfAllowed(resolved)
         previousCommittedWord = resolved
-        _state.value = _state.value.copy(composingWord = "")
+        return resolved
+    }
+
+    private fun commitComposingSmart() {
+        val resolved = commitComposingSmartInternal()
+        if (resolved != null) {
+            _state.value = _state.value.copy(composingWord = "")
+        }
     }
 
     private fun commitComposingRaw() {
@@ -776,17 +1451,24 @@ class KeyboardController(
 
     private fun refreshSuggestions(prefix: String, includeHeavyAnalysis: Boolean = false) {
         val current = _state.value
-        if (current.isPasswordProtected) {
+        if (current.isPasswordProtected || !currentPrefs.suggestionsEnabled) {
             _state.value = current.copy(suggestions = emptyList())
             return
         }
+        val perfMode = currentPrefs.performanceModeEnabled
         val fullBefore = cachedBeforeCursor
-        val list = if (prefix.isNotEmpty()) {
+        val list = if (perfMode) {
+            if (prefix.isNotEmpty()) {
+                dictionary.suggestForPrefix(prefix, current.activeLayout, limit = 2)
+            } else {
+                emptyList()
+            }
+        } else if (prefix.isNotEmpty()) {
             dictionary.suggestForPrefix(prefix, current.activeLayout, limit = 3)
         } else {
             dictionary.predictNextWords(previousCommittedWord.orEmpty(), current.activeLayout, fullBefore)
         }
-        if (includeHeavyAnalysis) {
+        if (includeHeavyAnalysis && !perfMode) {
             val fullText = fullBefore + prefix
             _state.value = current.copy(
                 suggestions = list,
@@ -809,27 +1491,38 @@ class KeyboardController(
     }
 
     companion object {
+        private val breakIteratorLocal = ThreadLocal.withInitial { BreakIterator.getCharacterInstance() }
+
         /**
          * Returns the exact UTF-16 Char count of the trailing Unicode grapheme cluster
          * or emoji sequence (surrogate pairs, VS-16, skin tones, ZWJ chains, flag pairs),
-         * while allowing single-mark backspace on Indic vowel signs/halant.
+         * while allowing single-mark backspace on Indic vowel signs/nukta/halant.
          */
         fun trailingDeletionCodeUnitCount(text: String): Int {
             if (text.isEmpty()) return 0
             val lastIdx = text.length - 1
             val lastChar = text[lastIdx]
 
-            // 1. Indic dependent vowel signs / halant / anusvara -> delete 1 mark cleanly for fast Bangla/Hindi editing
+            // 0. Zero-allocation fast path for ASCII printable characters (not trailing a ZWJ)
+            if (lastChar.code in 0x20..0x7E && (lastIdx == 0 || text[lastIdx - 1] != '\u200D')) {
+                return 1
+            }
+
+            // 1. Indic dependent vowel signs / nukta / halant / anusvara / length mark / Vedic marks -> delete 1 mark cleanly for fast Bangla/Hindi editing
             if (lastChar.code in 0x09BE..0x09CD ||
+                lastChar.code == 0x09D7 ||
+                lastChar.code == 0x09BC ||
                 lastChar.code in 0x0981..0x0983 ||
-                lastChar.code in 0x093E..0x094D ||
+                lastChar.code in 0x093C..0x094D ||
+                lastChar.code in 0x0951..0x0954 ||
+                lastChar.code in 0x0962..0x0963 ||
                 lastChar.code in 0x0901..0x0903
             ) {
                 return 1
             }
 
             // 2. Walk backward across full Emoji / ZWJ / VS-16 / Skin-Tone / Keycap / Regional Indicator cluster
-            var cursor = text.length
+            val cursor = text.length
             fun stepBackSingleAtom(end: Int): Int {
                 if (end <= 0) return end
                 val c = text[end - 1]
@@ -851,12 +1544,23 @@ class KeyboardController(
                 trailingCp = Character.codePointAt(text, pos)
             }
 
-            // Regional Indicator Flag Pair (e.g. 🇧🇩 = U+1F1E7 U+1F1E9)
+            // Regional Indicator Flag Pair (Unicode UAX #29 GB12/GB13: pair only on even contiguous run length)
             if (trailingCp in 0x1F1E6..0x1F1FF && pos >= 2) {
-                val prevStart = stepBackSingleAtom(pos)
-                val prevCp = Character.codePointAt(text, prevStart)
-                if (prevCp in 0x1F1E6..0x1F1FF) {
-                    return cursor - prevStart
+                var riCount = 1
+                var scanPos = pos
+                while (scanPos >= 2) {
+                    val prevStart = stepBackSingleAtom(scanPos)
+                    val prevCp = Character.codePointAt(text, prevStart)
+                    if (prevCp in 0x1F1E6..0x1F1FF) {
+                        riCount++
+                        scanPos = prevStart
+                    } else {
+                        break
+                    }
+                }
+                if (riCount % 2 == 0) {
+                    val pairStart = stepBackSingleAtom(pos)
+                    return cursor - pairStart
                 }
             }
 
@@ -876,8 +1580,8 @@ class KeyboardController(
             val walkedLen = cursor - pos
             if (walkedLen >= 2) return walkedLen
 
-            // 3. Fallback to BreakIterator for any other grapheme cluster
-            val iter = BreakIterator.getCharacterInstance()
+            // 3. Fallback to ThreadLocal BreakIterator for any other grapheme cluster (Arabic tashkeel, Latin accents, etc.)
+            val iter = breakIteratorLocal.get() ?: BreakIterator.getCharacterInstance()
             iter.setText(text)
             val end = iter.last()
             val prev = iter.previous()

@@ -21,6 +21,12 @@ object KeyboardLayouts {
         listOf("য", "শ", "চ", "ভ", "ব", "ন", "ম")
     )
 
+    val banglaFixedShiftedRows = listOf(
+        listOf("ধ", "ঊ", "ঈ", "ড়", "ঠ", "ঐ", "উ", "ই", "ঔ", "ফ"),
+        listOf("অ", "ষ", "ঢ", "থ", "ঘ", "ঃ", "ঝ", "খ", "ঙ"),
+        listOf("৳", "।", "ছ", "ং", "ঁ", "ণ", "ৎ")
+    )
+
     val banglaProvatRows = listOf(
         listOf("দ", "ূ", "ী", "র", "ট", "এ", "ু", "ি", "ও", "প"),
         listOf("া", "স", "ড", "ত", "গ", "হ", "জ", "ক", "ল"),
@@ -30,7 +36,7 @@ object KeyboardLayouts {
     val banglaProvatShiftedRows = listOf(
         listOf("ধ", "ঊ", "ঈ", "ড়", "ঠ", "ঐ", "উ", "ই", "ঔ", "ফ"),
         listOf("অ", "ষ", "ঢ", "থ", "ঘ", "ঃ", "ঝ", "খ", "ঙ"),
-        listOf("য", "শ্", "ছ", "ঋ", "ঞ", "ণ", "ং")
+        listOf("য", "ৎ", "ছ", "ঋ", "ঞ", "ণ", "ং")
     )
 
     val banglaNationalRows = listOf(
@@ -51,10 +57,22 @@ object KeyboardLayouts {
         listOf("ं", "म", "न", "व", "ल", "स", "य")
     )
 
+    val hindiShiftedRows = listOf(
+        listOf("औ", "ऐ", "आ", "ई", "ऊ", "भ", "ङ", "घ", "ध", "झ"),
+        listOf("ओ", "ए", "अ", "इ", "उ", "फ", "ख", "थ", "छ"),
+        listOf("ँ", "ट", "ठ", "ड", "ढ", "ण", "श", "ष")
+    )
+
     val arabicRows = listOf(
         listOf("ض", "ص", "ث", "ق", "ف", "غ", "ع", "ه", "خ", "ح"),
         listOf("ش", "س", "ي", "ب", "ل", "ا", "ت", "ن", "م"),
-        listOf("ئ", "ء", "ؤ", "ر", "ى", "ة", "و")
+        listOf("ج", "د", "ر", "و", "ط", "ك", "ة")
+    )
+
+    val arabicShiftedRows = listOf(
+        listOf("ذ", "ز", "ظ", "أ", "إ", "آ", "ؤ", "ئ", "ء", "ى"),
+        listOf("لا", "لأ", "لإ", "لآ", "ـ", "َ", "ُ", "ِ", "ّ"),
+        listOf("ْ", "ً", "ٌ", "ٍ", "؛", "،", "؟")
     )
 
     val symbolRows = listOf(
@@ -70,6 +88,107 @@ object KeyboardLayouts {
         return if (parsed.size >= 3) parsed.take(3) else banglaFixedRows
     }
 
+    /**
+     * Dedicated Bangla matra, hasanta (হসন্ত), and fola (য-ফলা, র-ফলা, ব-ফলা, ম-ফলা) strip
+     * so every core Bangla combining mark is always one tap away across all Bangla layouts.
+     */
+    val banglaDiacriticAndFolaStrip = listOf(
+        "্", "্য", "্র", "্ব", "্ম",
+        "া", "ি", "ী", "ু", "ূ", "ৃ", "ে", "ৈ", "ো", "ৌ",
+        "ঁ", "ং", "ঃ", "ৎ", "।"
+    )
+
+    /**
+     * Common Bangla conjuncts (যুক্তাক্ষর) for fast, accurate, clutter-free typing.
+     */
+    val banglaConjunctStrip = listOf(
+        "ক্ত", "ক্ষ", "জ্ঞ", "ঞ্জ", "ত্ত", "ত্র", "ন্ত", "ন্ধ", "প্র", "ব্ধ",
+        "ম্প", "স্ত", "স্থ", "হ্ণ", "হ্ম", "ন্ন", "ল্ল", "ক্ট", "ন্ড", "র্প"
+    )
+
+    fun isBanglaLayout(layout: KeyboardLayoutKind): Boolean = when (layout) {
+        KeyboardLayoutKind.BANGLA_PHONETIC,
+        KeyboardLayoutKind.BANGLA_FIXED,
+        KeyboardLayoutKind.BANGLA_PROVAT,
+        KeyboardLayoutKind.BANGLA_NATIONAL,
+        KeyboardLayoutKind.BANGLA_CUSTOM -> true
+        else -> false
+    }
+
+    private val latinSecondaryHints = mapOf(
+        "q" to "1", "w" to "2", "e" to "3", "r" to "4", "t" to "5",
+        "y" to "6", "u" to "7", "i" to "8", "o" to "9", "p" to "0",
+        "a" to "@", "s" to "#", "d" to "$", "f" to "%", "g" to "&",
+        "h" to "-", "j" to "+", "k" to "(", "l" to ")",
+        "z" to "*", "x" to "\"", "c" to "'", "v" to ":", "b" to ";",
+        "n" to "!", "m" to "?"
+    )
+
+    private val banglaFixedSecondaryHints = mapOf(
+        "দ" to "ধ", "ূ" to "ঊ", "ী" to "ঈ", "র" to "্র", "ট" to "ঠ",
+        "এ" to "ে", "ু" to "উ", "ি" to "ই", "ও" to "ো", "প" to "ফ",
+        "া" to "আ", "স" to "ষ", "ড" to "ড়", "ত" to "থ", "গ" to "ঘ",
+        "হ" to "ঃ", "জ" to "ঝ", "ক" to "খ", "ল" to "।",
+        "য" to "্য", "শ" to "ছ", "চ" to "ঞ", "ভ" to "ঋ", "ব" to "্ব",
+        "ন" to "ণ", "ম" to "্ম"
+    )
+
+    private val banglaProvatSecondaryHints = mapOf(
+        "দ" to "ধ", "ূ" to "ঊ", "ী" to "ঈ", "র" to "্র", "ট" to "ঠ",
+        "এ" to "ে", "ু" to "উ", "ি" to "ই", "ও" to "ো", "প" to "ফ",
+        "া" to "আ", "স" to "ষ", "ড" to "ড়", "ত" to "থ", "গ" to "ঘ",
+        "হ" to "ঃ", "জ" to "ঝ", "ক" to "খ", "ল" to "।",
+        "য়" to "্য", "শ" to "ছ", "চ" to "ৎ", "ভ" to "ঋ", "ব" to "্ব",
+        "ন" to "ণ", "ম" to "্ম"
+    )
+
+    private val banglaNationalSecondaryHints = mapOf(
+        "ঙ" to "ং", "য" to "্য", "ড" to "ঢ", "প" to "ফ", "ট" to "ঠ",
+        "চ" to "ছ", "জ" to "ঝ", "হ" to "ঃ", "গ" to "ঘ", "ড়" to "ঢ়",
+        "ৃ" to "ঋ", "ু" to "ূ", "ি" to "ী", "া" to "আ", "্" to "্র",
+        "ব" to "্ব", "ক" to "খ", "ত" to "থ", "দ" to "ধ",
+        "ো" to "ৌ", "ে" to "ৈ", "র" to "্র", "ন" to "ণ", "স" to "শ",
+        "ম" to "্ম", "ল" to "।"
+    )
+
+    private val hindiSecondaryHints = mapOf(
+        "ौ" to "औ", "ै" to "ऐ", "ा" to "आ", "ी" to "ई", "ू" to "ऊ",
+        "ब" to "भ", "ह" to "ङ", "ग" to "घ", "द" to "ध", "ज" to "झ",
+        "ो" to "ओ", "े" to "ए", "्" to "अ", "ि" to "इ", "ु" to "उ",
+        "प" to "फ", "र" to "ख", "क" to "थ", "त" to "छ",
+        "ं" to "ँ", "म" to "ट", "न" to "ठ", "व" to "ड", "ल" to "ढ",
+        "स" to "श", "य" to "ष"
+    )
+
+    private val arabicSecondaryHints = mapOf(
+        "ض" to "ذ", "ص" to "ز", "ث" to "ظ", "ق" to "أ", "ف" to "إ",
+        "غ" to "آ", "ع" to "ؤ", "ه" to "ئ", "خ" to "ء", "ح" to "ى",
+        "ش" to "لا", "س" to "لأ", "ي" to "لإ", "ب" to "لآ", "ل" to "ـ",
+        "ا" to "َ", "ت" to "ُ", "ن" to "ِ", "م" to "ّ",
+        "ج" to "ْ", "د" to "ً", "ر" to "ٌ", "و" to "ٍ", "ط" to "؛",
+        "ك" to "،", "ة" to "؟"
+    )
+
+    fun secondaryHintForKey(
+        layout: KeyboardLayoutKind,
+        keyChar: String,
+        isShifted: Boolean
+    ): String? {
+        if (isShifted) return null
+        val lower = keyChar.lowercase()
+        return when (layout) {
+            KeyboardLayoutKind.ENGLISH_QWERTY,
+            KeyboardLayoutKind.BANGLA_PHONETIC,
+            KeyboardLayoutKind.BANGLISH_HYBRID -> latinSecondaryHints[lower]
+            KeyboardLayoutKind.BANGLA_FIXED -> banglaFixedSecondaryHints[keyChar]
+            KeyboardLayoutKind.BANGLA_PROVAT -> banglaProvatSecondaryHints[keyChar]
+            KeyboardLayoutKind.BANGLA_NATIONAL -> banglaNationalSecondaryHints[keyChar]
+            KeyboardLayoutKind.BANGLA_CUSTOM -> null
+            KeyboardLayoutKind.HINDI_DEVANAGARI -> hindiSecondaryHints[keyChar]
+            KeyboardLayoutKind.ARABIC_STANDARD -> arabicSecondaryHints[keyChar]
+        }
+    }
+
     fun rowsForLayout(
         layout: KeyboardLayoutKind,
         isShifted: Boolean,
@@ -78,12 +197,12 @@ object KeyboardLayouts {
         KeyboardLayoutKind.ENGLISH_QWERTY,
         KeyboardLayoutKind.BANGLA_PHONETIC,
         KeyboardLayoutKind.BANGLISH_HYBRID -> englishRows
-        KeyboardLayoutKind.BANGLA_FIXED -> banglaFixedRows
+        KeyboardLayoutKind.BANGLA_FIXED -> if (isShifted) banglaFixedShiftedRows else banglaFixedRows
         KeyboardLayoutKind.BANGLA_PROVAT -> if (isShifted) banglaProvatShiftedRows else banglaProvatRows
         KeyboardLayoutKind.BANGLA_NATIONAL -> if (isShifted) banglaNationalShiftedRows else banglaNationalRows
-        KeyboardLayoutKind.BANGLA_CUSTOM -> parseCustomBanglaRows(customBanglaCsv)
-        KeyboardLayoutKind.HINDI_DEVANAGARI -> hindiRows
-        KeyboardLayoutKind.ARABIC_STANDARD -> arabicRows
+        KeyboardLayoutKind.BANGLA_CUSTOM -> if (isShifted) banglaFixedShiftedRows else parseCustomBanglaRows(customBanglaCsv)
+        KeyboardLayoutKind.HINDI_DEVANAGARI -> if (isShifted) hindiShiftedRows else hindiRows
+        KeyboardLayoutKind.ARABIC_STANDARD -> if (isShifted) arabicShiftedRows else arabicRows
     }
 
     val electricalAndEngineeringSymbols = listOf(

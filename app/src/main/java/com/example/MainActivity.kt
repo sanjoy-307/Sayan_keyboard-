@@ -1,10 +1,16 @@
 package com.example
 
+import android.content.Intent
 import android.os.Bundle
-import androidx.activity.ComponentActivity
+import android.view.WindowManager
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.viewModels
+import androidx.fragment.app.FragmentActivity
+import androidx.compose.foundation.layout.Box
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Surface
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Row
@@ -30,6 +36,7 @@ import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -43,8 +50,12 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.core.ai.configureAppCheck
+import com.example.core.security.AppLockManager
+import com.example.core.security.AppLockSession
+import com.example.core.security.BiometricStatus
 import com.example.ui.LipiStudioViewModel
 import com.example.ui.screens.AiMultimodalLabScreen
+import com.example.ui.screens.AppLockScreen
 import com.example.ui.screens.CustomizePrivacyScreen
 import com.example.ui.screens.RagAgentsScreen
 import com.example.ui.screens.StudioSandboxScreen
@@ -65,33 +76,143 @@ private val studioTabs = listOf(
     NavTab(R.string.nav_customize, Icons.Filled.Tune, Icons.Outlined.Tune, "nav_customize")
 )
 
-class MainActivity : ComponentActivity() {
+class MainActivity : FragmentActivity() {
+    private val hostViewModel: LipiStudioViewModel by viewModels()
+    private var pendingShareIntent: Intent? = null
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
         // STEP 1: Configure App Check with launch intent before any UI or Firebase operations
         configureAppCheck(this, intent)
+        handleIncomingShareIntent(intent)
 
         enableEdgeToEdge()
         setContent {
-            val viewModel: LipiStudioViewModel = viewModel()
+            val viewModel: LipiStudioViewModel = hostViewModel
             val prefs by viewModel.preferences.collectAsStateWithLifecycle()
+            val prefsLoaded by viewModel.prefsLoaded.collectAsStateWithLifecycle()
+            val isUnlocked by viewModel.isAppUnlocked.collectAsStateWithLifecycle()
+            val lockError by viewModel.appLockError.collectAsStateWithLifecycle()
+            val biometricStatus = AppLockManager.canAuthenticateBiometric(this@MainActivity)
             val darkTheme = when (prefs.darkModeOverride) {
                 "DARK" -> true
                 "LIGHT" -> false
                 else -> isSystemInDarkTheme()
             }
 
+            // Block screenshots, screen recording, and recents thumbnails whenever App Lock or Incognito is active.
+            LaunchedEffect(prefs.isAppLockConfigured(), prefs.incognitoMode) {
+                val shouldSecure = prefs.isAppLockConfigured() || prefs.incognitoMode
+                if (shouldSecure) {
+                    window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                } else {
+                    window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                }
+            }
+
+            LaunchedEffect(prefsLoaded) {
+                if (prefsLoaded) {
+                    val deferred = pendingShareIntent
+                    pendingShareIntent = null
+                    if (deferred != null) {
+                        handleIncomingShareIntent(deferred)
+                    }
+                }
+            }
+
             LipiAITheme(darkTheme = darkTheme, dynamicColor = prefs.dynamicColorEnabled) {
-                LipiStudioAppShell(viewModel = viewModel)
+                when {
+                    !prefsLoaded -> {
+                        Surface(modifier = Modifier.fillMaxSize()) {
+                            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                CircularProgressIndicator()
+                            }
+                        }
+                    }
+                    prefs.isAppLockConfigured() && !isUnlocked -> {
+                        AppLockScreen(
+                            errorMessage = lockError,
+                            lockoutUntilMs = prefs.appLockLockoutUntilMs,
+                            lockoutUntilElapsedMs = prefs.appLockLockoutUntilElapsedMs,
+                            lockoutBootCount = prefs.appLockLockoutBootCount,
+                            biometricAvailable = biometricStatus == BiometricStatus.AVAILABLE,
+                            biometricEnabled = prefs.biometricUnlockEnabled,
+                            onUnlockWithPin = { pin -> viewModel.unlockWithPin(pin) },
+                            onRequestBiometric = {
+                                AppLockManager.launchBiometricPrompt(
+                                    activity = this@MainActivity,
+                                    title = getString(R.string.app_lock_prompt_title),
+                                    subtitle = getString(R.string.app_lock_prompt_subtitle),
+                                    negativeButtonText = getString(R.string.app_lock_prompt_cancel),
+                                    onSuccess = { viewModel.onBiometricSuccess() },
+                                    onError = { msg -> viewModel.onBiometricError(msg) },
+                                    onCancelled = { viewModel.clearAppLockError() }
+                                )
+                            }
+                        )
+                    }
+                    else -> {
+                        LipiStudioAppShell(viewModel = viewModel)
+                    }
+                }
             }
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIncomingShareIntent(intent)
+    }
+
+    private fun handleIncomingShareIntent(intent: Intent?) {
+        if (intent == null) return
+        if (!hostViewModel.prefsLoaded.value) {
+            pendingShareIntent = Intent(intent)
+            return
+        }
+        val prefs = hostViewModel.preferences.value
+        if (AppLockSession.isCurrentlyLocked(prefs.isAppLockConfigured())) return
+        val sharedText = when (intent.action) {
+            Intent.ACTION_SEND -> if (intent.type?.startsWith("text/") == true) {
+                intent.getStringExtra(Intent.EXTRA_TEXT)
+            } else null
+            Intent.ACTION_PROCESS_TEXT -> intent.getCharSequenceExtra(Intent.EXTRA_PROCESS_TEXT)?.toString()
+            else -> null
+        }?.trim()?.take(MAX_SHARED_INTENT_CHARS).orEmpty()
+        if (sharedText.isNotBlank()) {
+            hostViewModel.onSharedTextForSmartReply(sharedText)
+        }
+    }
+
+    companion object {
+        private const val MAX_SHARED_INTENT_CHARS = 4_000
+    }
+
+    override fun onPause() {
+        super.onPause()
+        if (!isChangingConfigurations) {
+            hostViewModel.onHostBackgrounded(isConfigChange = false, relockApp = false)
+        }
+    }
+
+    override fun onStop() {
+        super.onStop()
+        hostViewModel.onHostBackgrounded(isConfigChange = isChangingConfigurations, relockApp = !isChangingConfigurations)
     }
 }
 
 @Composable
 fun LipiStudioAppShell(viewModel: LipiStudioViewModel) {
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
+    val openAiLabTrigger by viewModel.openAiLabTrigger.collectAsStateWithLifecycle()
+
+    LaunchedEffect(openAiLabTrigger) {
+        if (openAiLabTrigger > 0) {
+            selectedTab = 1
+        }
+    }
 
     BackHandler(enabled = selectedTab != 0) {
         selectedTab = 0

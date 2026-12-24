@@ -15,4 +15,12 @@
     <string name="privacy_incognito_banner">Incognito Mode Active — Zero learning &amp; cloud upload paused</string>
     <string name="privacy_sensitive_banner">Sensitive input detected — Auto-masked &amp; kept local</string>
     <string name="voice_permission_rationale">Sayan Keyboard requests microphone access only when you tap Voice Input.</string>
+    <string name="app_lock_title">Sayan Keyboard Locked</string>
+    <string name="app_lock_subtitle">Enter your PIN or use biometric verification to continue.</string>
+    <string name="app_lock_pin_label">PIN (4–8 digits)</string>
+    <string name="app_lock_unlock">Unlock</string>
+    <string name="app_lock_use_biometric">Use Biometric</string>
+    <string name="app_lock_prompt_title">Unlock Sayan Keyboard</string>
+    <string name="app_lock_prompt_subtitle">Confirm your identity to access saved settings and data</string>
+    <string name="app_lock_prompt_cancel">Use PIN</string>
 </resources>

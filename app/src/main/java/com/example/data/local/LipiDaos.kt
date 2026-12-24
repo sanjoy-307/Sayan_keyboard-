@@ -28,6 +28,12 @@ interface ClipboardDao {
     @Query("DELETE FROM clipboard_items WHERE isPinned = 0 AND expiresAt IS NOT NULL AND expiresAt <= :now")
     suspend fun deleteExpired(now: Long)
 
+    @Query(
+        "DELETE FROM clipboard_items WHERE isPinned = 0 AND id NOT IN " +
+            "(SELECT id FROM clipboard_items WHERE isPinned = 0 ORDER BY createdAt DESC LIMIT :maxCount)"
+    )
+    suspend fun trimUnpinnedToLimit(maxCount: Int = 100)
+
     @Query("DELETE FROM clipboard_items")
     suspend fun clearAll()
 }

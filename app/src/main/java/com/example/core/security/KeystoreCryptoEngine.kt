@@ -88,20 +88,39 @@ object KeystoreCryptoEngine {
         return PREFIX + encodeBase64(combined)
     }
 
-    fun decrypt(payload: String): String {
-        if (payload.isEmpty()) return ""
-        if (!payload.startsWith(PREFIX)) return payload
-        return try {
-            val raw = decodeBase64(payload.removePrefix(PREFIX))
-            if (raw.size <= IV_LENGTH_BYTES) return "[Encrypted payload unavailable]"
+    const val UNAVAILABLE_PLACEHOLDER = "[Encrypted payload unavailable]"
+    private const val MIN_COMBINED_BYTES = IV_LENGTH_BYTES + (GCM_TAG_BITS / 8) + 1
+
+    fun isValidEncryptedFormat(payload: String): Boolean {
+        if (!payload.startsWith(PREFIX)) return false
+        val encoded = payload.removePrefix(PREFIX)
+        return runCatching {
+            val raw = decodeBase64Strict(encoded)
+            raw.size >= MIN_COMBINED_BYTES
+        }.getOrDefault(false)
+    }
+
+    fun decryptStrict(payload: String): Result<String> {
+        if (payload.isEmpty()) return Result.success("")
+        if (!payload.startsWith(PREFIX)) {
+            return Result.failure(SecurityException("Rejected unencrypted or legacy-downgraded vault payload"))
+        }
+        return runCatching {
+            val raw = decodeBase64Strict(payload.removePrefix(PREFIX))
+            if (raw.size < MIN_COMBINED_BYTES) {
+                throw SecurityException("Encrypted payload truncated or missing authentication tag")
+            }
             val iv = raw.copyOfRange(0, IV_LENGTH_BYTES)
             val ciphertext = raw.copyOfRange(IV_LENGTH_BYTES, raw.size)
             val cipher = Cipher.getInstance(TRANSFORMATION)
             cipher.init(Cipher.DECRYPT_MODE, getOrCreateKey(), GCMParameterSpec(GCM_TAG_BITS, iv))
             String(cipher.doFinal(ciphertext), Charsets.UTF_8)
-        } catch (_: Throwable) {
-            "[Encrypted payload unavailable]"
         }
+    }
+
+    fun decrypt(payload: String): String {
+        if (payload.isEmpty()) return ""
+        return decryptStrict(payload).getOrDefault(UNAVAILABLE_PLACEHOLDER)
     }
 
     private const val B64_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
@@ -122,13 +141,21 @@ object KeystoreCryptoEngine {
         return out.toString()
     }
 
-    private fun decodeBase64(str: String): ByteArray {
+    private fun decodeBase64Strict(str: String): ByteArray {
         val clean = str.trim()
-        if (clean.isEmpty()) return ByteArray(0)
+        if (clean.isEmpty()) throw IllegalArgumentException("Empty Base64 payload")
         if (clean.length % 4 != 0) throw IllegalArgumentException("Malformed Base64 length")
+        val firstPad = clean.indexOf('=')
+        if (firstPad >= 0) {
+            val padCount = clean.length - firstPad
+            if (padCount > 2) throw IllegalArgumentException("Malformed Base64 padding count")
+            for (p in firstPad until clean.length) {
+                if (clean[p] != '=') throw IllegalArgumentException("Malformed mid-string Base64 padding")
+            }
+        }
         val lut = IntArray(128) { -1 }
         B64_CHARS.forEachIndexed { idx, c -> lut[c.code] = idx }
-        val padding = clean.count { it == '=' }
+        val padding = if (firstPad >= 0) clean.length - firstPad else 0
         val outLen = (clean.length * 3) / 4 - padding
         if (outLen <= 0) throw IllegalArgumentException("Malformed Base64 padding")
         val out = ByteArray(outLen)
