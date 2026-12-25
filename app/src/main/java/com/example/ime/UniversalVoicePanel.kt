@@ -81,6 +81,7 @@ fun UniversalVoiceImePanel(
     engine: UniversalVoiceEngine,
     hasMicPermission: Boolean,
     onRequestMicStart: (insertIntoField: Boolean) -> Unit,
+    onGrantMicPermission: () -> Unit = {},
     onUpdatePrefs: ((KeyboardPreferences) -> KeyboardPreferences) -> Unit,
     onClose: () -> Unit,
     onFeedback: () -> Unit
@@ -163,6 +164,43 @@ fun UniversalVoiceImePanel(
                 modifier = Modifier.testTag("uv_close_btn")
             ) {
                 Icon(Icons.Default.Close, contentDescription = "Close Universal Voice", tint = palette.textPrimary, modifier = Modifier.size(18.dp))
+            }
+        }
+
+        if (!hasMicPermission) {
+            Surface(
+                color = palette.keyBg,
+                shape = RoundedCornerShape(8.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .border(1.dp, palette.accent.copy(alpha = 0.65f), RoundedCornerShape(8.dp))
+                    .testTag("uv_mic_permission_banner")
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = "Microphone access needed for live Voice, Movie & Meeting modes.",
+                        color = palette.textPrimary,
+                        fontSize = 10.sp,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Button(
+                        onClick = {
+                            onFeedback()
+                            onGrantMicPermission()
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = palette.accent),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("uv_grant_mic_btn")
+                    ) {
+                        Text("Grant Mic", color = palette.onAccent, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
             }
         }
 

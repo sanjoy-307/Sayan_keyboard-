@@ -8,17 +8,18 @@ enum class KeyboardLayoutKind(
     val label: String,
     val shortCode: String,
     val usesQwertyKeys: Boolean = true,
-    val isRtl: Boolean = false
+    val isRtl: Boolean = false,
+    val spacebarLabel: String = label
 ) {
-    ENGLISH_QWERTY("English QWERTY", "EN", usesQwertyKeys = true),
-    BANGLA_PHONETIC("Bangla Avro (Phonetic)", "BN-A", usesQwertyKeys = true),
-    BANGLA_FIXED("বাংলা প্রমিত (Fixed)", "বাংলা", usesQwertyKeys = false),
-    BANGLISH_HYBRID("Banglish Smart", "BN+EN", usesQwertyKeys = true),
-    BANGLA_PROVAT("বাংলা প্রভাত (Provat)", "প্রভাত", usesQwertyKeys = false),
-    BANGLA_NATIONAL("বাংলা জাতীয় (National)", "জাতীয়", usesQwertyKeys = false),
-    BANGLA_CUSTOM("বাংলা কাস্টম (Custom)", "কাস্টম", usesQwertyKeys = false),
-    HINDI_DEVANAGARI("हिन्दी (Devanagari)", "हिन्दी", usesQwertyKeys = false),
-    ARABIC_STANDARD("العربية (Arabic)", "عربي", usesQwertyKeys = false, isRtl = true)
+    ENGLISH_QWERTY("English QWERTY", "EN", usesQwertyKeys = true, spacebarLabel = "English"),
+    BANGLA_PHONETIC("Bangla Avro (Phonetic)", "BN-A", usesQwertyKeys = true, spacebarLabel = "অভ্র"),
+    BANGLA_FIXED("বাংলা প্রমিত (Fixed)", "বাংলা", usesQwertyKeys = false, spacebarLabel = "বাংলা প্রমিত"),
+    BANGLISH_HYBRID("Banglish Smart", "BN+EN", usesQwertyKeys = true, spacebarLabel = "Banglish"),
+    BANGLA_PROVAT("বাংলা প্রভাত (Provat)", "প্রভাত", usesQwertyKeys = false, spacebarLabel = "প্রভাত"),
+    BANGLA_NATIONAL("বাংলা জাতীয় (National)", "জাতীয়", usesQwertyKeys = false, spacebarLabel = "জাতীয়"),
+    BANGLA_CUSTOM("বাংলা কাস্টম (Custom)", "কাস্টম", usesQwertyKeys = false, spacebarLabel = "কাস্টম"),
+    HINDI_DEVANAGARI("हिन्दी (Devanagari)", "हिन्दी", usesQwertyKeys = false, spacebarLabel = "हिन्दी"),
+    ARABIC_STANDARD("العربية (Arabic)", "عربي", usesQwertyKeys = false, isRtl = true, spacebarLabel = "العربية")
 }
 
 data class SupportedLanguage(

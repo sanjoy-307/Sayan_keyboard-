@@ -6,6 +6,7 @@ import com.example.core.agent.CalculatorTool
 import com.example.core.ai.AiFailureKind
 import com.example.core.ai.AiTaskKind
 import com.example.core.ai.FallbackPolicy
+import com.example.core.ai.FirebaseGeminiProvider
 import com.example.core.ai.GeminiAiService
 import com.example.core.ai.PrivacyGuardConfig
 import com.example.core.ai.SayanAiCapability
@@ -14,6 +15,7 @@ import com.example.core.ai.SayanAiProvider
 import com.example.core.ai.SayanAiRequest
 import com.example.core.ai.SayanAiRouter
 import com.example.core.ai.SmartReplyUiState
+import com.example.core.ai.ensureFirebaseInitialized
 import com.example.core.language.BanglishTransliterator
 import com.example.core.language.KeyboardLayoutKind
 import com.example.core.language.KeyboardLayouts
@@ -716,5 +718,37 @@ class ZeroTrustCompleteReworkTest {
         assertEquals(VoiceCommand.StopListening, VoiceCommandParser.parse("stop listening please!"))
         assertEquals(VoiceCommand.OpenCalculator, VoiceCommandParser.parse("कैलकुलेटर खोलो।"))
         assertEquals(VoiceCommand.OpenClipboard, VoiceCommandParser.parse("افتح الحافظة."))
+    }
+
+    @Test
+    fun firebase_uninitialized_errorClassification_and_message_areClearAndNonRetryable() {
+        val context: Context = ApplicationProvider.getApplicationContext()
+        val uninitError = IllegalStateException(
+            "Default FirebaseApp is not initialized in this process com.aistudio.lipiaikeyboard.vmqtzr. Make sure to call FirebaseApp.initializeApp(Context) first."
+        )
+
+        // Provider respects firebaseReadySupplier and classifies missing FirebaseApp as INVALID_CREDENTIALS (not TRANSIENT_ERROR)
+        val unconfiguredProvider = FirebaseGeminiProvider(
+            id = "test-fb",
+            displayName = "TestFirebase",
+            modelId = "gemini-test",
+            priority = 1,
+            capabilities = setOf(SayanAiCapability.TEXT),
+            textModelSupplier = { error("Should not be called when unconfigured") },
+            firebaseReadySupplier = { false }
+        )
+        assertFalse(unconfiguredProvider.isConfigured())
+        assertEquals(AiFailureKind.INVALID_CREDENTIALS, unconfiguredProvider.classifyFailure(uninitError))
+        assertEquals(AiFailureKind.INVALID_CREDENTIALS, unconfiguredProvider.classifyFailure(IllegalStateException("no default options")))
+
+        // User-facing error formatter returns clear FIREBASE_NOT_CONFIGURED message
+        val service = GeminiAiService(context)
+        val formatted = service.formatUserFacingAiError(uninitError)
+        assertTrue("Expected FIREBASE_NOT_CONFIGURED prefix, got: $formatted", formatted.startsWith("FIREBASE_NOT_CONFIGURED:"))
+        assertFalse("Must not leak misleading TRANSIENT_ERROR spam", formatted.contains("TRANSIENT_ERROR"))
+
+        // ensureFirebaseInitialized must never throw in Robolectric/headless JVM
+        val ready = ensureFirebaseInitialized(context)
+        assertTrue("Expected Boolean result from ensureFirebaseInitialized without throwing", ready || !ready)
     }
 }

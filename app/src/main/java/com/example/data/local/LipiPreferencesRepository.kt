@@ -53,12 +53,12 @@ data class KeyboardPreferences(
     val autoBlockSensitiveData: Boolean = true,
     val allowStyleLearning: Boolean = true,
     val activeLayout: KeyboardLayoutKind = KeyboardLayoutKind.ENGLISH_QWERTY,
-    val themeId: KeyboardThemeId = KeyboardThemeId.MIDNIGHT_NEURAL,
+    val themeId: KeyboardThemeId = KeyboardThemeId.SUNSET_HORIZON,
     val layoutMode: KeyboardLayoutMode = KeyboardLayoutMode.STANDARD_QWERTY,
     val keyShape: KeyShapeStyle = KeyShapeStyle.ROUNDED,
-    val keyHeightDp: Int = 50,
+    val keyHeightDp: Int = 52,
     val keySpacingDp: Int = 4,
-    val fontSizeSp: Int = 17,
+    val fontSizeSp: Int = 19,
     val hapticEnabled: Boolean = true,
     val soundEnabled: Boolean = false,
     val animationsEnabled: Boolean = true,
@@ -70,7 +70,7 @@ data class KeyboardPreferences(
     val activeLanguageSlots: List<KeyboardLayoutKind> = DEFAULT_ACTIVE_SLOTS,
     val perSlotAutocorrectDisabled: Set<String> = emptySet(),
     val operatingMode: UserOperatingMode = UserOperatingMode.STANDARD,
-    val showNumberRow: Boolean = false,
+    val showNumberRow: Boolean = true,
     val showFunctionRow: Boolean = false,
     val hapticIntensity: HapticIntensity = HapticIntensity.MEDIUM,
     val soundPack: KeySoundPack = KeySoundPack.SOFT_TAP,
@@ -373,7 +373,8 @@ class LipiPreferencesRepository(private val context: Context) {
 
     val preferences: Flow<KeyboardPreferences> = context.lipiDataStore.data
         .catch { exception ->
-            if (exception is IOException) emit(emptyPreferences()) else throw exception
+            if (exception is kotlinx.coroutines.CancellationException) throw exception
+            emit(emptyPreferences())
         }
         .map(::fromPreferences)
 
@@ -521,16 +522,16 @@ class LipiPreferencesRepository(private val context: Context) {
             }.getOrDefault(KeyboardLayoutKind.ENGLISH_QWERTY),
             themeId = runCatching {
                 KeyboardThemeId.valueOf(prefs[Keys.THEME_ID] ?: "")
-            }.getOrDefault(KeyboardThemeId.MIDNIGHT_NEURAL),
+            }.getOrDefault(KeyboardThemeId.SUNSET_HORIZON),
             layoutMode = runCatching {
                 KeyboardLayoutMode.valueOf(prefs[Keys.LAYOUT_MODE] ?: "")
             }.getOrDefault(KeyboardLayoutMode.STANDARD_QWERTY),
             keyShape = runCatching {
                 KeyShapeStyle.valueOf(prefs[Keys.KEY_SHAPE] ?: "")
             }.getOrDefault(KeyShapeStyle.ROUNDED),
-            keyHeightDp = prefs[Keys.KEY_HEIGHT_DP] ?: 50,
+            keyHeightDp = prefs[Keys.KEY_HEIGHT_DP] ?: 52,
             keySpacingDp = prefs[Keys.KEY_SPACING_DP] ?: 4,
-            fontSizeSp = prefs[Keys.FONT_SIZE_SP] ?: 17,
+            fontSizeSp = prefs[Keys.FONT_SIZE_SP] ?: 19,
             hapticEnabled = prefs[Keys.HAPTIC_ENABLED] ?: true,
             soundEnabled = prefs[Keys.SOUND_ENABLED] ?: false,
             animationsEnabled = prefs[Keys.ANIMATIONS_ENABLED] ?: true,
@@ -546,7 +547,7 @@ class LipiPreferencesRepository(private val context: Context) {
             operatingMode = runCatching {
                 UserOperatingMode.valueOf(prefs[Keys.OPERATING_MODE] ?: "")
             }.getOrDefault(UserOperatingMode.STANDARD),
-            showNumberRow = prefs[Keys.SHOW_NUMBER_ROW] ?: false,
+            showNumberRow = prefs[Keys.SHOW_NUMBER_ROW] ?: true,
             showFunctionRow = prefs[Keys.SHOW_FUNCTION_ROW] ?: false,
             hapticIntensity = runCatching {
                 HapticIntensity.valueOf(prefs[Keys.HAPTIC_INTENSITY] ?: "")

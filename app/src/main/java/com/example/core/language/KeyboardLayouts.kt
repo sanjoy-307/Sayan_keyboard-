@@ -6,6 +6,16 @@ package com.example.core.language
 object KeyboardLayouts {
 
     val numberRow = listOf("1", "2", "3", "4", "5", "6", "7", "8", "9", "0")
+    val banglaNumberRow = listOf("১", "২", "৩", "৪", "৫", "৬", "৭", "৮", "৯", "০")
+
+    fun numberRowForLayout(layout: KeyboardLayoutKind): List<Pair<String, String>> {
+        val isBn = isBanglaLayout(layout)
+        return numberRow.indices.map { idx ->
+            val en = numberRow[idx]
+            val bn = banglaNumberRow[idx]
+            if (isBn) bn to en else en to bn
+        }
+    }
 
     val functionShortcutRow = listOf("(", ")", "=", "/", "+", "-", ":", "_", "\"", "৳")
 
@@ -124,6 +134,15 @@ object KeyboardLayouts {
         "n" to "!", "m" to "?"
     )
 
+    private val latinNumberRowSecondaryHints = mapOf(
+        "q" to "৳", "w" to "%", "e" to "_", "r" to ";", "t" to "<",
+        "y" to ">", "u" to "+", "i" to "=", "o" to "[", "p" to "]",
+        "a" to "@", "s" to "#", "d" to "&", "f" to "*", "g" to "-",
+        "h" to "!", "j" to "?", "k" to "(", "l" to ")",
+        "z" to "\"", "x" to "~", "c" to "\\", "v" to "|", "b" to "`",
+        "n" to "'", "m" to ":"
+    )
+
     private val banglaFixedSecondaryHints = mapOf(
         "দ" to "ধ", "ূ" to "ঊ", "ী" to "ঈ", "র" to "্র", "ট" to "ঠ",
         "এ" to "ে", "ু" to "উ", "ি" to "ই", "ও" to "ো", "প" to "ফ",
@@ -172,14 +191,16 @@ object KeyboardLayouts {
     fun secondaryHintForKey(
         layout: KeyboardLayoutKind,
         keyChar: String,
-        isShifted: Boolean
+        isShifted: Boolean,
+        numberRowVisible: Boolean = false
     ): String? {
         if (isShifted) return null
         val lower = keyChar.lowercase()
         return when (layout) {
             KeyboardLayoutKind.ENGLISH_QWERTY,
             KeyboardLayoutKind.BANGLA_PHONETIC,
-            KeyboardLayoutKind.BANGLISH_HYBRID -> latinSecondaryHints[lower]
+            KeyboardLayoutKind.BANGLISH_HYBRID ->
+                if (numberRowVisible) latinNumberRowSecondaryHints[lower] else latinSecondaryHints[lower]
             KeyboardLayoutKind.BANGLA_FIXED -> banglaFixedSecondaryHints[keyChar]
             KeyboardLayoutKind.BANGLA_PROVAT -> banglaProvatSecondaryHints[keyChar]
             KeyboardLayoutKind.BANGLA_NATIONAL -> banglaNationalSecondaryHints[keyChar]

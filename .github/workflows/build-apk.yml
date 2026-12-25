@@ -74,8 +74,24 @@ jobs:
       - name: Make gradlew executable
         run: chmod +x gradlew
 
+      - name: Verify Firebase google-services.json
+        run: |
+          if [ ! -s "app/google-services.json" ]; then
+            echo "::error::app/google-services.json is missing! Firebase AI features (Smart Reply, Translation, AI Actions) will fail without it."
+            exit 1
+          fi
+          grep -q "com.aistudio.lipiaikeyboard.vmqtzr" app/google-services.json || {
+            echo "::error::app/google-services.json does not match applicationId com.aistudio.lipiaikeyboard.vmqtzr"
+            exit 1
+          }
+
       - name: Build Debug APK
-        run: ./gradlew :app:assembleDebug --no-daemon --stacktrace
+        run: |
+          ./gradlew :app:assembleDebug --no-daemon --stacktrace
+          grep -q "google_app_id" app/build/generated/res/processDebugGoogleServices/values/values.xml || {
+            echo "::error::google_app_id was not generated from app/google-services.json!"
+            exit 1
+          }
 
       - name: Upload Sayan Keyboard APK artifact
         uses: actions/upload-artifact@v4

@@ -33,6 +33,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Backspace
@@ -99,6 +100,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.core.language.KeyboardLayoutKind
 import com.example.core.language.KeyboardLayouts
 import com.example.core.language.SwipePoint
 import com.example.core.platform.HapticIntensity
@@ -128,6 +130,8 @@ fun LipiKeyboardPanel(
     universalVoiceState: UniversalVoiceUiState? = null,
     universalVoiceEngine: UniversalVoiceEngine? = null,
     onRequestUvMicStart: (Boolean) -> Unit = {},
+    onGrantMicPermission: () -> Unit = {},
+    showMicPermissionBanner: Boolean = false,
     onUpdatePrefs: ((KeyboardPreferences) -> KeyboardPreferences) -> Unit = {},
     onPasteForSmartReply: () -> String? = { null },
     isVaultLocked: Boolean = false,
@@ -207,7 +211,7 @@ fun LipiKeyboardPanel(
             modifier = Modifier
                 .fillMaxWidth(widthFraction)
                 .align(alignment)
-                .padding(horizontal = 4.dp, vertical = 6.dp)
+                .padding(start = 4.dp, end = 4.dp, top = 6.dp, bottom = 10.dp)
         ) {
             val animationsActive = preferences.animationsEnabled && !preferences.performanceModeEnabled
             val enterAnim = if (animationsActive) fadeIn() else EnterTransition.None
@@ -333,207 +337,333 @@ fun LipiKeyboardPanel(
                 }
             }
 
-            // 3. Top Toolbar: Quick Customizable Icons (respects preferences.customToolbarTools)
+            // 3. Unified Single-Row Header: Toggle | Icon-Only Tools OR 3-Slot Suggestions | Optional Bangla Strip Toggle | Pinned Right-Edge Mic
+            var showVoiceLangPicker by remember { mutableStateOf(false) }
+            var headerShowsSuggestionsOverride by remember { mutableStateOf<Boolean?>(null) }
+            val isBanglaActive = KeyboardLayouts.isBanglaLayout(uiState.activeLayout)
+            var showBanglaStrip by remember(uiState.activeLayout) {
+                mutableStateOf(isBanglaActive && uiState.activeLayout != KeyboardLayoutKind.BANGLA_PHONETIC)
+            }
+            val canShowSuggestions = !uiState.isPasswordProtected &&
+                preferences.suggestionsEnabled &&
+                uiState.subPanel == KeyboardSubPanel.LETTERS
+            val showSuggestionsInHeader = canShowSuggestions && (
+                headerShowsSuggestionsOverride
+                    ?: (uiState.composingWord.isNotEmpty() || uiState.activeLayout == KeyboardLayoutKind.BANGLA_PHONETIC)
+                )
             val enabledTools = remember(preferences.customToolbarTools) {
                 preferences.customToolbarTools.ifEmpty {
                     listOf("Voice", "Translate", "AI", "Clip", "Speak", "Write", "Emoji", "Tools")
                 }
             }
+            val perfScore = uiState.perfScorePercent
+            val perfAvg = uiState.avgCommitLatencyMs
+            val perfDesc = remember(perfScore, perfAvg) {
+                if (perfScore != null && perfAvg != null) {
+                    "Keystroke handler responsiveness ${perfScore} percent (local Kotlin budget vs 16.7ms), average ${String.format(java.util.Locale.US, "%.2f", perfAvg)} milliseconds"
+                } else {
+                    "Keystroke handler responsiveness not measured yet"
+                }
+            }
+            val arcColor = when {
+                perfScore == null -> palette.textMuted.copy(alpha = 0.45f)
+                perfScore >= 80 -> Color(0xFF10B981)
+                perfScore >= 50 -> Color(0xFFF59E0B)
+                else -> Color(0xFFEF4444)
+            }
+
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 4.dp, vertical = 3.dp),
+                    .height(48.dp)
+                    .padding(horizontal = 2.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                horizontalArrangement = Arrangement.spacedBy(2.dp)
             ) {
-                Row(
+                // Far-left compact mode toggle ("T" / suggestions switch) matching reference screenshot
+                Box(
                     modifier = Modifier
-                        .weight(1f)
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically
+                        .size(48.dp)
+                        .clip(CircleShape)
+                        .clickable {
+                            triggerFeedback()
+                            headerShowsSuggestionsOverride = !showSuggestionsInHeader
+                        }
+                        .testTag("ime_header_mode_toggle"),
+                    contentAlignment = Alignment.Center
                 ) {
-                enabledTools.forEach { toolKey ->
-                    when (toolKey) {
-                        "Translate" -> if (preferences.universalVoiceEnabled) ToolbarIconPill(
-                            icon = Icons.Default.Translate,
-                            label = "Translate",
-                            active = uiState.subPanel == KeyboardSubPanel.UNIVERSAL_VOICE,
-                            palette = palette,
-                            testTag = "ime_translate_toolbar_btn"
-                        ) {
-                            triggerFeedback()
-                            val opening = uiState.subPanel != KeyboardSubPanel.UNIVERSAL_VOICE
-                            if (opening) {
-                                val hasMic = androidx.core.content.ContextCompat.checkSelfPermission(
-                                    context,
-                                    android.Manifest.permission.RECORD_AUDIO
-                                ) == android.content.pm.PackageManager.PERMISSION_GRANTED
-                                universalVoiceEngine?.markReady(
-                                    hostPackageName = uiState.hostPackageName,
-                                    isPasswordProtected = uiState.isPasswordProtected,
-                                    hasMicPermission = hasMic
-                                )
-                            }
-                            controller.setSubPanel(
-                                if (opening) KeyboardSubPanel.UNIVERSAL_VOICE else KeyboardSubPanel.LETTERS
-                            )
-                        }
-                        "AI" -> ToolbarIconPill(
-                            icon = Icons.Default.AutoAwesome,
-                            label = "AI",
-                            active = uiState.subPanel == KeyboardSubPanel.AI_COPILOT,
-                            palette = palette,
-                            testTag = "ime_ai_toolbar_btn"
-                        ) {
-                            triggerFeedback()
-                            controller.setSubPanel(
-                                if (uiState.subPanel == KeyboardSubPanel.AI_COPILOT) KeyboardSubPanel.LETTERS else KeyboardSubPanel.AI_COPILOT
-                            )
-                        }
-                        "Voice" -> if (preferences.voiceEnabled) {
-                            val voiceLangBadge = remember(preferences.voiceLanguageOverride, uiState.activeLayout) {
-                                preferences.resolveVoiceLocaleShortLabel(uiState.activeLayout)
-                            }
-                            val voiceLabel = when {
-                                isTtsSpeaking -> voiceStatusText
-                                isVoiceListening -> "$voiceStatusText · $voiceLangBadge"
-                                voiceStatusText == "Starting mic..." || voiceStatusText == "Processing..." -> "$voiceStatusText · $voiceLangBadge"
-                                else -> "Voice · $voiceLangBadge"
-                            }
-                            ToolbarIconPill(
-                                icon = Icons.Default.Mic,
-                                label = voiceLabel,
-                                active = isVoiceListening || voiceStatusText == "Starting mic...",
-                                palette = palette,
-                                testTag = "ime_voice_btn"
-                            ) {
-                                triggerFeedback()
-                                onVoiceTap()
-                            }
-                        }
-                        "Speak" -> if (preferences.ttsEnabled) ToolbarIconPill(
-                            icon = Icons.AutoMirrored.Filled.VolumeUp,
-                            label = if (isTtsSpeaking) "Stop" else "Read",
-                            active = isTtsSpeaking,
-                            palette = palette,
-                            testTag = "ime_tts_btn"
-                        ) {
-                            triggerFeedback()
-                            onSpeakDraftTap()
-                        }
-                        "Clip" -> if (preferences.clipboardHistoryEnabled) ToolbarIconPill(
-                            icon = Icons.Default.ContentPaste,
-                            label = "Clip",
-                            active = uiState.subPanel == KeyboardSubPanel.CLIPBOARD,
-                            palette = palette,
-                            testTag = "ime_clipboard_btn"
-                        ) {
-                            triggerFeedback()
-                            controller.setSubPanel(
-                                if (uiState.subPanel == KeyboardSubPanel.CLIPBOARD) KeyboardSubPanel.LETTERS else KeyboardSubPanel.CLIPBOARD
-                            )
-                        }
-                        "Write" -> ToolbarIconPill(
-                            icon = Icons.Default.Draw,
-                            label = "Write",
-                            active = uiState.subPanel == KeyboardSubPanel.HANDWRITING,
-                            palette = palette,
-                            testTag = "ime_handwriting_btn"
-                        ) {
-                            triggerFeedback()
-                            controller.setSubPanel(
-                                if (uiState.subPanel == KeyboardSubPanel.HANDWRITING) KeyboardSubPanel.LETTERS else KeyboardSubPanel.HANDWRITING
-                            )
-                        }
-                        "Emoji" -> ToolbarIconPill(
-                            icon = Icons.Default.EmojiEmotions,
-                            label = "Emoji",
-                            active = uiState.subPanel == KeyboardSubPanel.EMOJI_STICKERS,
-                            palette = palette,
-                            testTag = "ime_emoji_btn"
-                        ) {
-                            triggerFeedback()
-                            controller.setSubPanel(
-                                if (uiState.subPanel == KeyboardSubPanel.EMOJI_STICKERS) KeyboardSubPanel.LETTERS else KeyboardSubPanel.EMOJI_STICKERS
-                            )
-                        }
-                        "Tools" -> ToolbarIconPill(
-                            icon = Icons.Default.Build,
-                            label = "Tools",
-                            active = uiState.subPanel == KeyboardSubPanel.TOOLS,
-                            palette = palette,
-                            testTag = "ime_tools_btn"
-                        ) {
-                            triggerFeedback()
-                            controller.setSubPanel(
-                                if (uiState.subPanel == KeyboardSubPanel.TOOLS) KeyboardSubPanel.LETTERS else KeyboardSubPanel.TOOLS
-                            )
-                        }
-                    }
-                }
-                }
-                // Compact real live Typing Speed Meter (WPM) — independently controlled by showTypingSpeedMeter
-                if (preferences.showTypingSpeedMeter) {
-                    val wpm = uiState.typingWpm
-                    val wpmColor = when {
-                        wpm >= 40 -> Color(0xFF10B981)
-                        wpm > 0 -> palette.accent
-                        else -> palette.textMuted
-                    }
                     Box(
                         modifier = Modifier
-                            .clip(RoundedCornerShape(999.dp))
-                            .background(palette.specialKeyBg.copy(alpha = 0.85f))
-                            .padding(horizontal = 8.dp, vertical = 5.dp)
-                            .semantics(mergeDescendants = true) {
-                                contentDescription = "Typing speed $wpm words per minute"
-                            }
-                            .testTag("ime_wpm_meter"),
+                            .size(26.dp)
+                            .clip(CircleShape)
+                            .border(
+                                width = 1.4.dp,
+                                color = if (showSuggestionsInHeader) palette.accent else palette.textPrimary.copy(alpha = 0.72f),
+                                shape = CircleShape
+                            )
+                            .background(
+                                if (showSuggestionsInHeader) palette.accent.copy(alpha = 0.16f) else Color.Transparent
+                            ),
                         contentAlignment = Alignment.Center
                     ) {
                         Text(
-                            text = "$wpm WPM",
-                            color = wpmColor,
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.Bold,
-                            maxLines = 1
+                            text = if (showSuggestionsInHeader) "T" else "⋮",
+                            color = if (showSuggestionsInHeader) palette.accent else palette.textPrimary.copy(alpha = 0.90f),
+                            fontSize = if (showSuggestionsInHeader) 12.sp else 15.sp,
+                            fontWeight = FontWeight.Bold
                         )
                     }
                 }
-                val perfScore = uiState.perfScorePercent
-                val perfAvg = uiState.avgCommitLatencyMs
-                val perfDesc = remember(perfScore, perfAvg) {
-                    if (perfScore != null && perfAvg != null) {
-                        "Keystroke handler responsiveness ${perfScore} percent (local Kotlin budget vs 16.7ms), average ${String.format(java.util.Locale.US, "%.2f", perfAvg)} milliseconds"
-                    } else {
-                        "Keystroke handler responsiveness not measured yet"
+
+                // Center slot: seamlessly switches between 3-slot Suggestion Strip and clean Icon-Only Utility Bar
+                if (showSuggestionsInHeader) {
+                    CompositionLocalProvider(
+                        LocalLayoutDirection provides if (uiState.activeLayout.isRtl) LayoutDirection.Rtl else LayoutDirection.Ltr
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            val displaySuggestions = uiState.suggestions.take(3)
+                            displaySuggestions.forEachIndexed { idx, suggestion ->
+                                if (idx > 0) {
+                                    Box(
+                                        modifier = Modifier
+                                            .width(1.dp)
+                                            .height(18.dp)
+                                            .background(palette.textPrimary.copy(alpha = 0.24f))
+                                    )
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(48.dp)
+                                        .clickable {
+                                            triggerFeedback()
+                                            controller.onSuggestionTap(suggestion)
+                                        }
+                                        .testTag("ime_suggestion_$idx"),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        text = suggestion,
+                                        color = if (idx == 0 && uiState.composingWord.isNotEmpty()) {
+                                            palette.accent
+                                        } else {
+                                            palette.textPrimary
+                                        },
+                                        fontSize = 15.sp,
+                                        fontWeight = if (idx == 0 && uiState.composingWord.isNotEmpty()) {
+                                            FontWeight.SemiBold
+                                        } else {
+                                            FontWeight.Medium
+                                        },
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.padding(horizontal = 4.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    Row(
+                        modifier = Modifier
+                            .weight(1f)
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(2.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        enabledTools.forEach { toolKey ->
+                            when (toolKey) {
+                                "Voice" -> { /* Pinned on the far right edge so it is always visible */ }
+                                "Emoji" -> ToolbarIconButton(
+                                    icon = Icons.Default.EmojiEmotions,
+                                    label = "Emoji",
+                                    active = uiState.subPanel == KeyboardSubPanel.EMOJI_STICKERS,
+                                    palette = palette,
+                                    testTag = "ime_emoji_btn"
+                                ) {
+                                    triggerFeedback()
+                                    controller.setSubPanel(
+                                        if (uiState.subPanel == KeyboardSubPanel.EMOJI_STICKERS) KeyboardSubPanel.LETTERS else KeyboardSubPanel.EMOJI_STICKERS
+                                    )
+                                }
+                                "Translate" -> if (preferences.universalVoiceEnabled) ToolbarIconButton(
+                                    icon = Icons.Default.Translate,
+                                    label = "Translate",
+                                    active = uiState.subPanel == KeyboardSubPanel.UNIVERSAL_VOICE,
+                                    palette = palette,
+                                    testTag = "ime_translate_toolbar_btn"
+                                ) {
+                                    triggerFeedback()
+                                    val opening = uiState.subPanel != KeyboardSubPanel.UNIVERSAL_VOICE
+                                    if (opening) {
+                                        val hasMic = androidx.core.content.ContextCompat.checkSelfPermission(
+                                            context,
+                                            android.Manifest.permission.RECORD_AUDIO
+                                        ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+                                        universalVoiceEngine?.markReady(
+                                            hostPackageName = uiState.hostPackageName,
+                                            isPasswordProtected = uiState.isPasswordProtected,
+                                            hasMicPermission = hasMic
+                                        )
+                                    }
+                                    controller.setSubPanel(
+                                        if (opening) KeyboardSubPanel.UNIVERSAL_VOICE else KeyboardSubPanel.LETTERS
+                                    )
+                                }
+                                "Clip" -> if (preferences.clipboardHistoryEnabled) ToolbarIconButton(
+                                    icon = Icons.Default.ContentPaste,
+                                    label = "Clipboard",
+                                    active = uiState.subPanel == KeyboardSubPanel.CLIPBOARD,
+                                    palette = palette,
+                                    testTag = "ime_clipboard_btn"
+                                ) {
+                                    triggerFeedback()
+                                    controller.setSubPanel(
+                                        if (uiState.subPanel == KeyboardSubPanel.CLIPBOARD) KeyboardSubPanel.LETTERS else KeyboardSubPanel.CLIPBOARD
+                                    )
+                                }
+                                "AI" -> ToolbarIconButton(
+                                    icon = Icons.Default.AutoAwesome,
+                                    label = "AI Copilot",
+                                    active = uiState.subPanel == KeyboardSubPanel.AI_COPILOT,
+                                    palette = palette,
+                                    testTag = "ime_ai_toolbar_btn"
+                                ) {
+                                    triggerFeedback()
+                                    controller.setSubPanel(
+                                        if (uiState.subPanel == KeyboardSubPanel.AI_COPILOT) KeyboardSubPanel.LETTERS else KeyboardSubPanel.AI_COPILOT
+                                    )
+                                }
+                                "Speak" -> if (preferences.ttsEnabled) ToolbarIconButton(
+                                    icon = Icons.AutoMirrored.Filled.VolumeUp,
+                                    label = if (isTtsSpeaking) "Stop Speaking" else "Read Aloud",
+                                    active = isTtsSpeaking,
+                                    palette = palette,
+                                    testTag = "ime_tts_btn"
+                                ) {
+                                    triggerFeedback()
+                                    onSpeakDraftTap()
+                                }
+                                "Write" -> ToolbarIconButton(
+                                    icon = Icons.Default.Draw,
+                                    label = "Handwriting",
+                                    active = uiState.subPanel == KeyboardSubPanel.HANDWRITING,
+                                    palette = palette,
+                                    testTag = "ime_handwriting_btn"
+                                ) {
+                                    triggerFeedback()
+                                    controller.setSubPanel(
+                                        if (uiState.subPanel == KeyboardSubPanel.HANDWRITING) KeyboardSubPanel.LETTERS else KeyboardSubPanel.HANDWRITING
+                                    )
+                                }
+                                "Tools" -> ToolbarIconButton(
+                                    icon = Icons.Default.Build,
+                                    label = "Tools",
+                                    active = uiState.subPanel == KeyboardSubPanel.TOOLS,
+                                    palette = palette,
+                                    testTag = "ime_tools_btn"
+                                ) {
+                                    triggerFeedback()
+                                    controller.setSubPanel(
+                                        if (uiState.subPanel == KeyboardSubPanel.TOOLS) KeyboardSubPanel.LETTERS else KeyboardSubPanel.TOOLS
+                                    )
+                                }
+                            }
+                        }
+
+                        // Compact live Typing Speed Meter (WPM) — independently controlled by showTypingSpeedMeter
+                        if (preferences.showTypingSpeedMeter) {
+                            val wpm = uiState.typingWpm
+                            val wpmColor = when {
+                                wpm >= 40 -> Color(0xFF10B981)
+                                wpm > 0 -> palette.accent
+                                else -> palette.textMuted
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .background(palette.specialKeyBg.copy(alpha = 0.72f))
+                                    .padding(horizontal = 7.dp, vertical = 3.dp)
+                                    .semantics(mergeDescendants = true) {
+                                        contentDescription = "Typing speed $wpm words per minute"
+                                    }
+                                    .testTag("ime_wpm_meter"),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = "$wpm WPM",
+                                    color = wpmColor,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1
+                                )
+                            }
+                        }
+
                     }
                 }
-                val arcColor = when {
-                    perfScore == null -> palette.textMuted.copy(alpha = 0.45f)
-                    perfScore >= 80 -> Color(0xFF10B981)
-                    perfScore >= 50 -> Color(0xFFF59E0B)
-                    else -> Color(0xFFEF4444)
+
+                // Compact inline Bangla যুক্তাক্ষর/ফলা toggle inside header (zero wasted empty row!)
+                if (isBanglaActive && uiState.subPanel == KeyboardSubPanel.LETTERS) {
+                    Box(
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .height(48.dp)
+                            .clickable {
+                                triggerFeedback()
+                                showBanglaStrip = !showBanglaStrip
+                            }
+                            .testTag("bn_strip_toggle"),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(
+                                    if (showBanglaStrip) palette.accent.copy(alpha = 0.24f)
+                                    else palette.specialKeyBg.copy(alpha = 0.65f)
+                                )
+                                .border(
+                                    1.dp,
+                                    if (showBanglaStrip) palette.accent else palette.borderColor,
+                                    RoundedCornerShape(999.dp)
+                                )
+                                .padding(horizontal = 8.dp, vertical = 4.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = "যুক্ত",
+                                color = if (showBanglaStrip) palette.accent else palette.textPrimary,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1
+                            )
+                        }
+                    }
                 }
-                Row(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(999.dp))
-                        .background(palette.specialKeyBg.copy(alpha = 0.85f))
-                        .padding(horizontal = 6.dp, vertical = 4.dp)
-                        .semantics(mergeDescendants = true) { contentDescription = perfDesc }
-                        .testTag("ime_perf_indicator"),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    Box(contentAlignment = Alignment.Center, modifier = Modifier.size(24.dp)) {
-                        Canvas(modifier = Modifier.size(24.dp)) {
+
+                // Subtle compact performance gauge pinned outside horizontal scroll (keeps ime_perf_indicator visible without clutter)
+                if (!showSuggestionsInHeader) {
+                    Box(
+                        modifier = Modifier
+                            .padding(horizontal = 2.dp)
+                            .size(24.dp)
+                            .semantics(mergeDescendants = true) { contentDescription = perfDesc }
+                            .testTag("ime_perf_indicator"),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Canvas(modifier = Modifier.size(20.dp)) {
                             drawArc(
-                                color = palette.borderColor.copy(alpha = 0.5f),
+                                color = palette.borderColor.copy(alpha = 0.45f),
                                 startAngle = 0f,
                                 sweepAngle = 360f,
                                 useCenter = false,
-                                style = Stroke(width = 3.dp.toPx(), cap = StrokeCap.Round)
+                                style = Stroke(width = 2.4.dp.toPx(), cap = StrokeCap.Round)
                             )
                             val sweep = if (perfScore != null) (perfScore / 100f) * 360f else 0f
                             if (sweep > 0f) {
@@ -542,23 +672,100 @@ fun LipiKeyboardPanel(
                                     startAngle = -90f,
                                     sweepAngle = sweep,
                                     useCenter = false,
-                                    style = Stroke(width = 3.dp.toPx(), cap = StrokeCap.Round)
+                                    style = Stroke(width = 2.4.dp.toPx(), cap = StrokeCap.Round)
                                 )
                             }
                         }
                         Text(
-                            text = perfScore?.let { "$it%" } ?: "--",
-                            color = palette.textPrimary,
+                            text = perfScore?.let { "$it" } ?: "•",
+                            color = palette.textPrimary.copy(alpha = 0.85f),
                             fontSize = 7.sp,
                             fontWeight = FontWeight.Bold,
                             maxLines = 1
                         )
                     }
                 }
+
+                // Far-right pinned always-visible Voice Mic icon button (long-press opens language picker)
+                if (preferences.voiceEnabled) {
+                    val voiceLangBadge = remember(preferences.voiceLanguageOverride, uiState.activeLayout) {
+                        preferences.resolveVoiceLocaleShortLabel(uiState.activeLayout)
+                    }
+                    val micActive = isVoiceListening || voiceStatusText == "Starting mic..."
+                    PinnedVoiceMicIconButton(
+                        active = micActive,
+                        langBadge = if (micActive || showVoiceLangPicker) voiceLangBadge else null,
+                        contentDescription = "Voice typing ($voiceLangBadge). Long press to change language.",
+                        palette = palette,
+                        testTag = "ime_voice_btn",
+                        onClick = {
+                            triggerFeedback()
+                            onVoiceTap()
+                        },
+                        onLongClick = {
+                            triggerFeedback()
+                            showVoiceLangPicker = !showVoiceLangPicker
+                        }
+                    )
+                }
             }
 
-            // 4. Quick 4-Slot Language Selector Overlay Bar
-            AnimatedVisibility(visible = uiState.showLanguageQuickPicker, enter = enterAnim, exit = exitAnim) {
+            // 3b. Single Sleek Inline Microphone Permission Banner (launches translucent prompt; stays inside host app)
+            AnimatedVisibility(visible = showMicPermissionBanner && preferences.voiceEnabled, enter = enterAnim, exit = exitAnim) {
+                Surface(
+                    color = palette.specialKeyBg,
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 4.dp, vertical = 2.dp)
+                        .border(1.dp, palette.accent.copy(alpha = 0.55f), RoundedCornerShape(10.dp))
+                        .testTag("ime_mic_permission_banner")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(start = 10.dp, end = 6.dp, top = 2.dp, bottom = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Mic,
+                            contentDescription = "Microphone needed",
+                            tint = palette.accent,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Text(
+                            text = "Mic needed for Voice Typing",
+                            color = palette.textPrimary,
+                            fontSize = 11.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Button(
+                            onClick = {
+                                triggerFeedback()
+                                onGrantMicPermission()
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = palette.accent),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("ime_grant_mic_btn")
+                        ) {
+                            Text("Grant Mic", color = palette.onAccent, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+            }
+
+            // 3c. Long-press Voice Typing Language Picker
+            AnimatedVisibility(visible = showVoiceLangPicker && preferences.voiceEnabled, enter = enterAnim, exit = exitAnim) {
+                val options = listOf(
+                    "AUTO" to "Auto",
+                    "bn-BD" to "বাংলা",
+                    "en-US" to "English",
+                    "hi-IN" to "हिन्दी",
+                    "ar-SA" to "العربية"
+                )
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -566,7 +773,39 @@ fun LipiKeyboardPanel(
                         .padding(horizontal = 4.dp, vertical = 2.dp),
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    preferences.activeLanguageSlots.forEach { slot ->
+                    options.forEach { (code, label) ->
+                        FilterChip(
+                            selected = preferences.voiceLanguageOverride.equals(code, ignoreCase = true),
+                            onClick = {
+                                triggerFeedback()
+                                onUpdatePrefs { it.copy(voiceLanguageOverride = code) }
+                                showVoiceLangPicker = false
+                            },
+                            colors = FilterChipDefaults.filterChipColors(
+                                containerColor = palette.specialKeyBg,
+                                labelColor = palette.textPrimary,
+                                selectedContainerColor = palette.accent,
+                                selectedLabelColor = palette.onAccent
+                            ),
+                            label = { Text("🎤 $label", fontSize = 11.sp) }
+                        )
+                    }
+                }
+            }
+
+            // 4. Quick Language Selector Overlay Bar (Active Slots + All 9 Layouts 1-tap away)
+            AnimatedVisibility(visible = uiState.showLanguageQuickPicker, enter = enterAnim, exit = exitAnim) {
+                val allLayoutsOrdered = remember(preferences.activeLanguageSlots) {
+                    (preferences.activeLanguageSlots + KeyboardLayoutKind.entries).distinct()
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
+                        .padding(horizontal = 4.dp, vertical = 2.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    allLayoutsOrdered.forEach { slot ->
                         FilterChip(
                             selected = slot == uiState.activeLayout,
                             onClick = {
@@ -579,48 +818,8 @@ fun LipiKeyboardPanel(
                                 selectedContainerColor = palette.accent,
                                 selectedLabelColor = palette.onAccent
                             ),
-                            label = { Text(slot.label, fontSize = 11.sp) }
+                            label = { Text(slot.spacebarLabel, fontSize = 11.sp) }
                         )
-                    }
-                }
-            }
-
-            // 5. Prediction Strip (respects RTL scripts such as Arabic & independent suggestionsEnabled toggle)
-            if (!uiState.isPasswordProtected && preferences.suggestionsEnabled && uiState.subPanel == KeyboardSubPanel.LETTERS) {
-                CompositionLocalProvider(
-                    LocalLayoutDirection provides if (uiState.activeLayout.isRtl) LayoutDirection.Rtl else LayoutDirection.Ltr
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 4.dp, vertical = 3.dp),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        uiState.suggestions.take(3).forEachIndexed { idx, suggestion ->
-                            Box(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .height(48.dp)
-                                    .padding(vertical = 4.dp)
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .background(palette.specialKeyBg.copy(alpha = preferences.keyAlpha))
-                                    .clickable {
-                                        triggerFeedback()
-                                        controller.onSuggestionTap(suggestion)
-                                    }
-                                    .testTag("ime_suggestion_$idx"),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Text(
-                                    text = suggestion,
-                                    color = if (idx == 0) palette.accent else palette.textPrimary,
-                                    fontSize = 13.sp,
-                                    fontWeight = if (idx == 0) FontWeight.SemiBold else FontWeight.Normal,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-                        }
                     }
                 }
             }
@@ -653,6 +852,7 @@ fun LipiKeyboardPanel(
                             palette = palette,
                             keyCorner = keyCorner,
                             isWideSplit = isWideSplit,
+                            showBanglaStrip = showBanglaStrip,
                             onFeedback = ::triggerFeedback,
                             controller = controller
                         )
@@ -752,6 +952,7 @@ fun LipiKeyboardPanel(
                             onRequestMicStart = { insertIntoField ->
                                 onRequestUvMicStart(insertIntoField)
                             },
+                            onGrantMicPermission = onGrantMicPermission,
                             onUpdatePrefs = onUpdatePrefs,
                             onClose = { controller.setSubPanel(KeyboardSubPanel.LETTERS) },
                             onFeedback = ::triggerFeedback
@@ -780,6 +981,7 @@ fun LipiKeyboardPanel(
                         keyCorner = keyCorner,
                         isWideSplit = isWideSplit,
                         isSymbols = false,
+                        showBanglaStrip = showBanglaStrip,
                         onFeedback = ::triggerFeedback,
                         controller = controller
                     )
@@ -789,8 +991,60 @@ fun LipiKeyboardPanel(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun ToolbarIconPill(
+private fun PinnedVoiceMicIconButton(
+    active: Boolean,
+    langBadge: String?,
+    contentDescription: String,
+    palette: KeyboardPalette,
+    testTag: String,
+    onClick: () -> Unit,
+    onLongClick: () -> Unit
+) {
+    Box(
+        modifier = Modifier
+            .minimumInteractiveComponentSize()
+            .size(48.dp)
+            .clip(CircleShape)
+            .combinedClickable(
+                onClick = onClick,
+                onLongClick = onLongClick,
+                onLongClickLabel = "Choose voice typing language"
+            )
+            .testTag(testTag),
+        contentAlignment = Alignment.Center
+    ) {
+        Box(
+            modifier = Modifier
+                .size(if (active) 36.dp else 32.dp)
+                .clip(CircleShape)
+                .background(if (active) palette.accent else Color.Transparent),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                imageVector = Icons.Default.Mic,
+                contentDescription = contentDescription,
+                tint = if (active) palette.onAccent else palette.textPrimary,
+                modifier = Modifier.size(22.dp)
+            )
+        }
+        if (!langBadge.isNullOrBlank()) {
+            Text(
+                text = langBadge,
+                color = if (active) palette.accent else palette.textMuted,
+                fontSize = 7.sp,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(bottom = 1.dp)
+            )
+        }
+    }
+}
+
+@Composable
+private fun ToolbarIconButton(
     icon: androidx.compose.ui.graphics.vector.ImageVector,
     label: String,
     active: Boolean,
@@ -801,31 +1055,25 @@ private fun ToolbarIconPill(
     Box(
         modifier = Modifier
             .minimumInteractiveComponentSize()
+            .size(48.dp)
+            .clip(CircleShape)
             .clickable(onClick = onClick)
             .testTag(testTag),
         contentAlignment = Alignment.Center
     ) {
-        Row(
+        Box(
             modifier = Modifier
-                .height(34.dp)
-                .clip(RoundedCornerShape(16.dp))
-                .background(if (active) palette.accent else palette.specialKeyBg)
-                .padding(horizontal = 10.dp),
-            verticalAlignment = Alignment.CenterVertically
+                .size(32.dp)
+                .clip(CircleShape)
+                .background(if (active) palette.accent.copy(alpha = 0.24f) else Color.Transparent),
+            contentAlignment = Alignment.Center
         ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = label,
-            tint = if (active) palette.onAccent else palette.accent,
-            modifier = Modifier.size(16.dp)
-        )
-        Spacer(Modifier.width(4.dp))
-        Text(
-            text = label,
-            color = if (active) palette.onAccent else palette.textPrimary,
-            fontSize = 11.sp,
-            fontWeight = FontWeight.SemiBold
-        )
+            Icon(
+                imageVector = icon,
+                contentDescription = label,
+                tint = if (active) palette.accent else palette.textPrimary.copy(alpha = 0.90f),
+                modifier = Modifier.size(20.dp)
+            )
         }
     }
 }
@@ -840,6 +1088,7 @@ private fun KeyGridLetters(
     keyCorner: Dp,
     isWideSplit: Boolean,
     isSymbols: Boolean = false,
+    showBanglaStrip: Boolean = false,
     onFeedback: () -> Unit,
     controller: KeyboardController
 ) {
@@ -849,9 +1098,16 @@ private fun KeyGridLetters(
     val keyHeight = if (isElderly) maxOf(preferences.keyHeightDp, 62).dp else preferences.keyHeightDp.dp
     val fontSizeSp = if (isElderly) maxOf(preferences.fontSizeSp, 21) else preferences.fontSizeSp
     val keyGap = preferences.keySpacingDp.dp
-    val keySurfaceColor = palette.keyBg.copy(alpha = preferences.keyAlpha)
-    val specialSurfaceColor = palette.specialKeyBg.copy(alpha = preferences.keyAlpha)
-    val borderWidth = if (preferences.keyShape == KeyShapeStyle.GLASS && preferences.keyBorderWidthDp == 0f) 1f else preferences.keyBorderWidthDp
+    // Preserve translucent frosted-glass theme alphas while still honoring the user's Key Opacity slider.
+    val keySurfaceColor = palette.keyBg.copy(alpha = (palette.keyBg.alpha * preferences.keyAlpha).coerceIn(0.15f, 1f))
+    val specialSurfaceColor = palette.specialKeyBg.copy(alpha = (palette.specialKeyBg.alpha * preferences.keyAlpha).coerceIn(0.20f, 1f))
+    val borderWidth = if (preferences.keyBorderWidthDp > 0.05f) {
+        preferences.keyBorderWidthDp
+    } else if (preferences.keyShape == KeyShapeStyle.GLASS || palette.keyBg.alpha < 0.99f) {
+        0.75f
+    } else {
+        0f
+    }
     val keyShape = remember(keyCorner) { RoundedCornerShape(keyCorner) }
     val keyChrome: Modifier.(Color) -> Modifier = { bg ->
         this
@@ -929,38 +1185,67 @@ private fun KeyGridLetters(
             }
 
             if (!isSymbols && (preferences.showNumberRow || isDev)) {
+                val pairedNumbers = remember(uiState.activeLayout) {
+                    KeyboardLayouts.numberRowForLayout(uiState.activeLayout)
+                }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(keyGap)
                 ) {
-                    KeyboardLayouts.numberRow.forEach { numKey ->
+                    pairedNumbers.forEach { (primaryDigit, altDigit) ->
                         Box(
                             modifier = Modifier
                                 .weight(1f)
                                 .height(48.dp)
-                                .clickable {
-                                    onFeedback()
-                                    controller.onKeyTap(numKey)
-                                }
-                                .padding(vertical = 4.dp),
+                                .combinedClickable(
+                                    onClick = {
+                                        onFeedback()
+                                        controller.onKeyTap(primaryDigit)
+                                    },
+                                    onLongClickLabel = "Insert $altDigit",
+                                    onLongClick = {
+                                        onFeedback()
+                                        controller.onKeyTap(altDigit)
+                                    }
+                                )
+                                .testTag("key_num_$primaryDigit"),
                             contentAlignment = Alignment.Center
                         ) {
                             Box(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .height(38.dp)
-                                    .keyChrome(keySurfaceColor),
+                                    .height(40.dp)
+                                    .keyChrome(keySurfaceColor)
+                                    .padding(horizontal = 2.dp),
                                 contentAlignment = Alignment.Center
                             ) {
-                                Text(numKey, color = palette.textPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                                Text(
+                                    text = altDigit,
+                                    color = palette.textMuted.copy(alpha = 0.85f),
+                                    fontSize = 8.sp,
+                                    fontWeight = FontWeight.Normal,
+                                    maxLines = 1,
+                                    modifier = Modifier
+                                        .align(Alignment.TopEnd)
+                                        .padding(top = 2.dp, end = 2.dp)
+                                        .clearAndSetSemantics { }
+                                )
+                                Text(
+                                    text = primaryDigit,
+                                    color = palette.textPrimary,
+                                    fontSize = (fontSizeSp - 1).coerceAtLeast(15).sp,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1,
+                                    modifier = Modifier.padding(top = 3.dp)
+                                )
                             }
                         }
                     }
                 }
             }
 
-            // Clean Bangla hasanta/fola/matra & conjunct (যুক্তাক্ষর) quick strip for readable, effortless typing
-            if (!isSymbols && KeyboardLayouts.isBanglaLayout(uiState.activeLayout)) {
+            // Expandable Bangla hasanta/fola/matra & conjunct (যুক্তাক্ষর) drawer — controlled cleanly from header pill (no dead empty row!)
+            if (!isSymbols && KeyboardLayouts.isBanglaLayout(uiState.activeLayout) && showBanglaStrip) {
                 var showConjuncts by remember { mutableStateOf(false) }
                 val stripItems = if (showConjuncts) KeyboardLayouts.banglaConjunctStrip else KeyboardLayouts.banglaDiacriticAndFolaStrip
                 Row(
@@ -978,60 +1263,60 @@ private fun KeyGridLetters(
                                 showConjuncts = !showConjuncts
                             }
                             .padding(vertical = 6.dp)
-                            .testTag("bn_strip_toggle"),
+                            .testTag("bn_strip_mode_switch"),
                         contentAlignment = Alignment.Center
                     ) {
-                        Box(
-                            modifier = Modifier
-                                .height(34.dp)
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(palette.accent.copy(alpha = 0.16f))
-                                .border(1.dp, palette.accent.copy(alpha = 0.35f), RoundedCornerShape(8.dp))
-                                .padding(horizontal = 10.dp),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text(
-                                text = if (showConjuncts) "ফলা/কার" else "যুক্তাক্ষর",
-                                color = palette.accent,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 1
-                            )
-                        }
-                    }
-                    stripItems.forEach { glyph ->
-                        val displayGlyph = if (glyph == "্") "◌্" else if (glyph in setOf("া", "ি", "ী", "ু", "ূ", "ৃ", "ে", "ৈ", "ো", "ৌ", "ঁ", "ং", "ঃ")) "◌$glyph" else glyph
-                        Box(
-                            modifier = Modifier
-                                .minimumInteractiveComponentSize()
-                                .height(48.dp)
-                                .clickable {
-                                    onFeedback()
-                                    controller.onKeyTap(glyph)
-                                }
-                                .padding(vertical = 6.dp)
-                                .testTag("bn_quick_$glyph"),
-                            contentAlignment = Alignment.Center
-                        ) {
                             Box(
                                 modifier = Modifier
-                                    .widthIn(min = 34.dp)
                                     .height(34.dp)
-                                    .keyChrome(specialSurfaceColor)
-                                    .padding(horizontal = 8.dp),
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(palette.accent.copy(alpha = 0.18f))
+                                    .border(1.dp, palette.accent.copy(alpha = 0.4f), RoundedCornerShape(8.dp))
+                                    .padding(horizontal = 10.dp),
                                 contentAlignment = Alignment.Center
                             ) {
                                 Text(
-                                    text = displayGlyph,
-                                    color = palette.textPrimary,
-                                    fontSize = 15.sp,
-                                    lineHeight = 20.sp,
-                                    fontWeight = FontWeight.Medium,
+                                    text = if (showConjuncts) "ফলা/কার" else "যুক্তাক্ষর",
+                                    color = palette.accent,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
                                     maxLines = 1
                                 )
                             }
                         }
-                    }
+                        stripItems.forEach { glyph ->
+                            val displayGlyph = if (glyph == "্") "◌্" else if (glyph in setOf("া", "ি", "ী", "ু", "ূ", "ৃ", "ে", "ৈ", "ো", "ৌ", "ঁ", "ং", "ঃ")) "◌$glyph" else glyph
+                            Box(
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .height(48.dp)
+                                    .clickable {
+                                        onFeedback()
+                                        controller.onKeyTap(glyph)
+                                    }
+                                    .padding(vertical = 6.dp)
+                                    .testTag("bn_quick_$glyph"),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .widthIn(min = 34.dp)
+                                        .height(34.dp)
+                                        .keyChrome(specialSurfaceColor)
+                                        .padding(horizontal = 8.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        text = displayGlyph,
+                                        color = palette.textPrimary,
+                                        fontSize = 15.sp,
+                                        lineHeight = 20.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        maxLines = 1
+                                    )
+                                }
+                            }
+                        }
                 }
             }
 
@@ -1077,8 +1362,14 @@ private fun KeyGridLetters(
                         } else {
                             keyChar
                         }
-                        val secondaryHint = remember(uiState.activeLayout, keyChar, uiState.isShifted, isSymbols) {
-                            if (isSymbols) null else KeyboardLayouts.secondaryHintForKey(uiState.activeLayout, keyChar, uiState.isShifted)
+                        val numberRowVisible = !isSymbols && (preferences.showNumberRow || isDev)
+                        val secondaryHint = remember(uiState.activeLayout, keyChar, uiState.isShifted, isSymbols, numberRowVisible) {
+                            if (isSymbols) null else KeyboardLayouts.secondaryHintForKey(
+                                uiState.activeLayout,
+                                keyChar,
+                                uiState.isShifted,
+                                numberRowVisible = numberRowVisible
+                            )
                         }
                         LetterKeyButton(
                             display = display,
@@ -1199,7 +1490,8 @@ private fun KeyGridLetters(
             }
             }
 
-            // Bottom Action Row
+            // Bottom Action Row — clean Ridmik-style rhythm: [?123] [🌐] [,] [◀ English / অভ্র ▶] [. / ।] [Enter]
+            val isBanglaBottom = KeyboardLayouts.isBanglaLayout(uiState.activeLayout)
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(keyGap),
@@ -1207,7 +1499,7 @@ private fun KeyGridLetters(
             ) {
                 Box(
                     modifier = Modifier
-                        .weight(1.3f)
+                        .weight(1.25f)
                         .height(keyHeight)
                         .keyChrome(specialSurfaceColor)
                         .clickable {
@@ -1229,7 +1521,7 @@ private fun KeyGridLetters(
 
                 Box(
                     modifier = Modifier
-                        .weight(1.1f)
+                        .weight(1.0f)
                         .height(keyHeight)
                         .keyChrome(specialSurfaceColor)
                         .combinedClickable(
@@ -1247,16 +1539,37 @@ private fun KeyGridLetters(
                 ) {
                     Icon(
                         Icons.Default.Language,
-                        contentDescription = "Switch Language",
+                        contentDescription = "Switch Language (long press for all 9 layouts)",
                         tint = palette.accent,
                         modifier = Modifier.size(20.dp)
                     )
                 }
 
+                Box(
+                    modifier = Modifier
+                        .weight(0.75f)
+                        .height(keyHeight)
+                        .keyChrome(keySurfaceColor)
+                        .combinedClickable(
+                            onClick = {
+                                onFeedback()
+                                controller.onKeyTap(",")
+                            },
+                            onLongClick = {
+                                onFeedback()
+                                controller.onKeyTap(if (isBanglaBottom) "।" else ";")
+                            }
+                        )
+                        .testTag("key_comma"),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(",", color = palette.textPrimary, fontSize = fontSizeSp.sp, fontWeight = FontWeight.Medium)
+                }
+
                 var spaceDragOffset by remember { mutableFloatStateOf(0f) }
                 Box(
                     modifier = Modifier
-                        .weight(4.2f)
+                        .weight(3.8f)
                         .height(keyHeight)
                         .keyChrome(keySurfaceColor)
                         .pointerInput(preferences.activeLanguageSlots) {
@@ -1285,48 +1598,48 @@ private fun KeyGridLetters(
                         .testTag("key_space"),
                     contentAlignment = Alignment.Center
                 ) {
-                    val latencyLabel = remember(uiState.measuredKeystrokeCount, uiState.lastCommitLatencyMs, uiState.lastCommitLatencyExactMs) {
-                        val exact = uiState.lastCommitLatencyExactMs
-                        when {
-                            uiState.measuredKeystrokeCount <= 0 -> "--"
-                            exact != null && exact < 1.0 -> "<1ms"
-                            exact != null -> "${exact.toLong()}ms"
-                            else -> "${uiState.lastCommitLatencyMs}ms"
-                        }
-                    }
                     Text(
-                        text = "◀ ${uiState.activeLayout.label} • $latencyLabel ▶",
-                        color = palette.textMuted,
-                        fontSize = 11.sp,
+                        text = "◀ ${uiState.activeLayout.spacebarLabel} ▶",
+                        color = palette.textPrimary.copy(alpha = 0.85f),
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
                 }
 
+                val endPunct = if (isBanglaBottom) "।" else "."
+                val endPunctAlt = if (isBanglaBottom) "." else "?"
                 Box(
                     modifier = Modifier
-                        .weight(0.9f)
+                        .weight(0.75f)
                         .height(keyHeight)
-                        .clip(RoundedCornerShape(keyCorner))
+                        .clip(keyShape)
                         .background(keySurfaceColor)
                         .then(
                             if (borderWidth > 0.05f) {
-                                Modifier.border(borderWidth.dp, palette.borderColor, RoundedCornerShape(keyCorner))
+                                Modifier.border(borderWidth.dp, palette.borderColor, keyShape)
                             } else Modifier
                         )
-                        .clickable {
-                            onFeedback()
-                            controller.onKeyTap(".")
-                        }
+                        .combinedClickable(
+                            onClick = {
+                                onFeedback()
+                                controller.onKeyTap(endPunct)
+                            },
+                            onLongClick = {
+                                onFeedback()
+                                controller.onKeyTap(endPunctAlt)
+                            }
+                        )
                         .testTag("key_period"),
                     contentAlignment = Alignment.Center
                 ) {
-                    Text(".", color = palette.textPrimary, fontSize = fontSizeSp.sp, fontWeight = FontWeight.Bold)
+                    Text(endPunct, color = palette.textPrimary, fontSize = fontSizeSp.sp, fontWeight = FontWeight.Bold)
                 }
 
                 Box(
                     modifier = Modifier
-                        .weight(1.5f)
+                        .weight(1.35f)
                         .height(keyHeight)
                         .keyChrome(palette.accent)
                         .clickable {

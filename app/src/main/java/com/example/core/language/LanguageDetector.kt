@@ -18,7 +18,9 @@ object LanguageDetector {
         "ekta", "koro", "korun", "dao", "den", "likho", "likhe", "kholo", "khulo",
         "bondho", "ager", "sob", "shob", "thik", "notun", "pichone", "samne", "dekhao",
         "khojo", "hisab", "chalu", "kotha", "accha", "bolo", "bolun", "bujhi", "bujhlam",
-        "muche", "sesh", "shesh", "shuru", "onubad", "lekha", "jao", "korchi", "pari"
+        "muche", "sesh", "shesh", "shuru", "onubad", "lekha", "jao", "korchi", "pari",
+        "proyojon", "projukti", "swadhinota", "sadhinota", "shikkha", "bebostha", "byabostha",
+        "proshno", "bhalobasha", "valobasha", "desh", "bhasha", "amra", "tomra", "tara"
     )
     private val ambiguousBanglishTokens = setOf("mon", "eta")
 
@@ -163,7 +165,7 @@ object LanguageDetector {
             )
             multiNonLatin && dominantNonLatin.first == "bn" -> LanguageDetectionResult(
                 primaryLanguage = "Mixed (Bangla + Multilingual)",
-                languageCode = "bn-en",
+                languageCode = "bn-mixed",
                 isMixedLanguage = true,
                 detectedScripts = scripts,
                 confidence = 0.88f

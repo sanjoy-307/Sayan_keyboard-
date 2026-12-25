@@ -73,6 +73,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -119,6 +120,26 @@ class LipiInputMethodService :
     private var activeEditorInfo: EditorInfo? = null
     private var lastSelfInputEditAtMs: Long = 0L
     private var screenOffReceiverRegistered = false
+    private val needsMicPermissionBanner = kotlinx.coroutines.flow.MutableStateFlow(false)
+    private val micPermissionListener: (Boolean) -> Unit = { granted ->
+        needsMicPermissionBanner.value = !granted
+        if (granted && ::controller.isInitialized) {
+            controller.dismissAiPreview()
+        }
+    }
+
+    private fun setLifecycleStateSafely(target: Lifecycle.State) {
+        try {
+            val current = lifecycleRegistry.currentState
+            if (current == Lifecycle.State.DESTROYED || current == target) return
+            if (target.isAtLeast(Lifecycle.State.STARTED) && !current.isAtLeast(Lifecycle.State.CREATED)) {
+                lifecycleRegistry.currentState = Lifecycle.State.CREATED
+            }
+            lifecycleRegistry.currentState = target
+        } catch (t: Throwable) {
+            Log.w("LipiIME", "Skipped unsafe lifecycle transition to $target", t)
+        }
+    }
 
     private val screenOffReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -162,26 +183,31 @@ class LipiInputMethodService :
             val expireHours = currentPrefs.clipboardAutoExpireHours
             val expiresAt = if (expireHours > 0) nowMs + expireHours * 3_600_000L else null
             serviceScope.launch(Dispatchers.IO) {
-                database.clipboardDao().insert(
-                    ClipboardItemEntity(
-                        encryptedContent = encrypted,
-                        previewMasked = if (assessment.hasSensitiveData) "[Sensitive item redacted]" else text.take(120),
-                        isSensitive = assessment.hasSensitiveData,
-                        category = if (assessment.hasSensitiveData) "OTP/Masked" else "Text",
-                        expiresAt = expiresAt
+                runCatching {
+                    database.clipboardDao().insert(
+                        ClipboardItemEntity(
+                            encryptedContent = encrypted,
+                            previewMasked = if (assessment.hasSensitiveData) "[Sensitive item redacted]" else text.take(120),
+                            isSensitive = assessment.hasSensitiveData,
+                            category = if (assessment.hasSensitiveData) "OTP/Masked" else "Text",
+                            expiresAt = expiresAt
+                        )
                     )
-                )
-                database.clipboardDao().trimUnpinnedToLimit(100)
+                    database.clipboardDao().trimUnpinnedToLimit(100)
+                }.onFailure { Log.w("LipiIME", "Clipboard persist skipped", it) }
             }
         }
     }
 
     override fun onCreate() {
         super.onCreate()
-        savedStateController.performRestore(null)
-        lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_CREATE)
+        runCatching { savedStateController.performRestore(null) }
+            .onFailure { Log.w("LipiIME", "SavedState restore skipped", it) }
+        setLifecycleStateSafely(Lifecycle.State.CREATED)
+        MicPermissionResultBus.addListener(micPermissionListener)
 
-        configureAppCheck(applicationContext, null)
+        runCatching { configureAppCheck(applicationContext, null) }
+            .onFailure { Log.w("LipiIME", "App Check init deferred", it) }
         database = LipiDatabase.getInstance(applicationContext)
         prefsRepo = LipiPreferencesRepository(applicationContext)
         geminiService = GeminiAiService(applicationContext)
@@ -194,35 +220,45 @@ class LipiInputMethodService :
             dictionary = dictionary,
             geminiAiService = geminiService,
             onLearnWord = { word ->
-                database.personalWordDao().upsertLearnedWord(
-                    word = word,
-                    languageCode = currentPrefs.activeLayout.shortCode
-                )
+                runCatching {
+                    database.personalWordDao().upsertLearnedWord(
+                        word = word,
+                        languageCode = currentPrefs.activeLayout.shortCode
+                    )
+                }.onFailure { Log.w("LipiIME", "Personal word learn skipped", it) }
             },
             onLayoutChanged = { newLayout ->
-                voiceTranslateJob?.cancel()
-                voiceTranslateJob = null
                 val uvCur = universalVoiceEngine.state.value
-                if (uvCur.isMicActive || uvCur.isTranslatingChunk || uvCur.isAutoLoopActive) {
-                    universalVoiceEngine.pauseSession()
-                }
-                if (speechTts.isListening()) {
-                    speechTts.cancelListening()
-                    speechTts.resetVoiceState()
-                }
-                if (speechTts.isTtsSpeaking.value) {
-                    speechTts.stopSpeaking()
+                val uvActive = uvCur.isMicActive || uvCur.isTranslatingChunk || uvCur.isAutoLoopActive
+                if (!uvActive) {
+                    voiceTranslateJob?.cancel()
+                    voiceTranslateJob = null
+                    if (speechTts.isListening()) {
+                        speechTts.cancelListening()
+                        speechTts.resetVoiceState()
+                    }
+                    if (speechTts.isTtsSpeaking.value) {
+                        speechTts.stopSpeaking()
+                    }
                 }
                 currentPrefs = currentPrefs.withLayoutSwitched(newLayout)
                 universalVoiceEngine.syncPreferences(currentPrefs)
                 serviceScope.launch {
-                    prefsRepo.update { it.withLayoutSwitched(newLayout) }
+                    runCatching { prefsRepo.update { it.withLayoutSwitched(newLayout) } }
                 }
             }
         )
 
         serviceScope.launch {
-            combine(prefsRepo.preferences, database.personalWordDao().observeAll()) { prefs, words ->
+            val safePrefsFlow = prefsRepo.preferences.catch { e ->
+                Log.w("LipiIME", "Prefs flow error; using defaults", e)
+                emit(currentPrefs)
+            }
+            val safeWordsFlow = database.personalWordDao().observeAll().catch { e ->
+                Log.w("LipiIME", "Personal words flow error; using empty list", e)
+                emit(emptyList())
+            }
+            combine(safePrefsFlow, safeWordsFlow) { prefs, words ->
                 prefs to words
             }.collect { (prefs, words) ->
                 currentPrefs = prefs
@@ -403,15 +439,20 @@ class LipiInputMethodService :
                                     if (uvCur.isMicActive || uvCur.isTranslatingChunk) {
                                         universalVoiceEngine.pauseSession()
                                     }
+                                    val hasMic = hasRecordAudioPermission()
+                                    needsMicPermissionBanner.value = !hasMic
                                     val pkg = controller.state.value.hostPackageName
                                     universalVoiceEngine.selectScenario(
                                         scenario = UniversalVoiceScenario.MOVIE_VIDEO,
                                         hostPackageName = pkg,
                                         isPasswordProtected = controller.state.value.isPasswordProtected,
-                                        hasMicPermission = true
+                                        hasMicPermission = hasMic
                                     )
                                     controller.setSubPanel(KeyboardSubPanel.UNIVERSAL_VOICE)
-                                    controller.showInlineStatus("Opened Movie / Video translate mode.")
+                                    controller.showInlineStatus(
+                                        if (hasMic) "Opened Movie / Video translate mode."
+                                        else "Movie mode opened — tap Grant Mic to enable live audio."
+                                    )
                                 }
                             }
                             is VoiceCommand.OpenMeetingMode -> {
@@ -422,15 +463,20 @@ class LipiInputMethodService :
                                     if (uvCur.isMicActive || uvCur.isTranslatingChunk) {
                                         universalVoiceEngine.pauseSession()
                                     }
+                                    val hasMic = hasRecordAudioPermission()
+                                    needsMicPermissionBanner.value = !hasMic
                                     val pkg = controller.state.value.hostPackageName
                                     universalVoiceEngine.selectScenario(
                                         scenario = UniversalVoiceScenario.MEETING,
                                         hostPackageName = pkg,
                                         isPasswordProtected = controller.state.value.isPasswordProtected,
-                                        hasMicPermission = true
+                                        hasMicPermission = hasMic
                                     )
                                     controller.setSubPanel(KeyboardSubPanel.UNIVERSAL_VOICE)
-                                    controller.showInlineStatus("Opened Meeting mode.")
+                                    controller.showInlineStatus(
+                                        if (hasMic) "Opened Meeting mode."
+                                        else "Meeting mode opened — tap Grant Mic to enable live audio."
+                                    )
                                 }
                             }
                             is VoiceCommand.SmartReply -> {
@@ -608,20 +654,23 @@ class LipiInputMethodService :
         }
     }
 
+    private fun hasRecordAudioPermission(): Boolean =
+        androidx.core.content.ContextCompat.checkSelfPermission(
+            this,
+            android.Manifest.permission.RECORD_AUDIO
+        ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+
     private fun startVoiceForActiveLayout() {
         if (!currentPrefs.voiceEnabled) {
             controller.showInlineStatus("Voice input is turned OFF in Settings.")
             return
         }
-        val granted = androidx.core.content.ContextCompat.checkSelfPermission(
-            this,
-            android.Manifest.permission.RECORD_AUDIO
-        ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+        val granted = hasRecordAudioPermission()
         if (!granted) {
-            controller.showInlineStatus("Microphone permission required — opening Sayan Keyboard to grant Mic access.")
-            openPermissionHostApp()
+            needsMicPermissionBanner.value = true
             return
         }
+        needsMicPermissionBanner.value = false
         val tag = currentPrefs.resolveVoiceLocale(controller.state.value.activeLayout)
         speechTts.startListening(
             languageTag = tag,
@@ -632,10 +681,12 @@ class LipiInputMethodService :
 
     private fun openPermissionHostApp() {
         runCatching {
-            val intent = Intent(this, com.example.MainActivity::class.java).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            val intent = Intent(this, MicPermissionActivity::class.java).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION)
             }
             startActivity(intent)
+        }.onFailure {
+            Log.e("LipiIME", "Failed to launch translucent MicPermissionActivity", it)
         }
     }
 
@@ -849,18 +900,18 @@ class LipiInputMethodService :
             langTag.startsWith("ar") -> KeyboardLayoutKind.ARABIC_STANDARD
             else -> KeyboardLayoutKind.ENGLISH_QWERTY
         }
-        voiceTranslateJob?.cancel()
-        voiceTranslateJob = null
         val uvCur = universalVoiceEngine.state.value
-        if (uvCur.isMicActive || uvCur.isTranslatingChunk || uvCur.isAutoLoopActive) {
-            universalVoiceEngine.pauseSession()
-        }
-        if (speechTts.isListening()) {
-            speechTts.cancelListening()
-            speechTts.resetVoiceState()
-        }
-        if (speechTts.isTtsSpeaking.value) {
-            speechTts.stopSpeaking()
+        val uvActive = uvCur.isMicActive || uvCur.isTranslatingChunk || uvCur.isAutoLoopActive
+        if (!uvActive) {
+            voiceTranslateJob?.cancel()
+            voiceTranslateJob = null
+            if (speechTts.isListening()) {
+                speechTts.cancelListening()
+                speechTts.resetVoiceState()
+            }
+            if (speechTts.isTtsSpeaking.value) {
+                speechTts.stopSpeaking()
+            }
         }
         currentPrefs = currentPrefs.withLayoutSwitched(mapped)
         controller.setLayout(mapped, notifyHost = false)
@@ -885,27 +936,33 @@ class LipiInputMethodService :
     }
 
     private fun bindViewTreeOwners(target: View?) {
-        target?.let {
-            it.setViewTreeLifecycleOwner(this)
-            it.setViewTreeViewModelStoreOwner(this)
-            it.setViewTreeSavedStateRegistryOwner(this)
-        }
+        runCatching {
+            target?.let {
+                it.setViewTreeLifecycleOwner(this)
+                it.setViewTreeViewModelStoreOwner(this)
+                it.setViewTreeSavedStateRegistryOwner(this)
+            }
+        }.onFailure { Log.w("LipiIME", "ViewTreeOwner bind skipped", it) }
     }
 
     override fun onCreateInputView(): View {
         bindViewTreeOwners(window?.window?.decorView)
-
-        return ComposeView(this).apply {
-            bindViewTreeOwners(this)
-            setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
-            setContent {
-                val uiState by controller.state.collectAsState()
-                val prefs by prefsRepo.preferences.collectAsState(initial = currentPrefs)
-                val clips by database.clipboardDao().observeAll().collectAsState(initial = emptyList())
-                val uvState by universalVoiceEngine.state.collectAsState()
-                val voiceState by speechTts.voiceState.collectAsState()
-                val micActive by speechTts.isMicActive.collectAsState()
-                val ttsSpeaking by speechTts.isTtsSpeaking.collectAsState()
+        return try {
+            ComposeView(this).apply {
+                bindViewTreeOwners(this)
+                setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
+                setContent {
+                    val uiState by controller.state.collectAsState()
+                    val prefs by androidx.compose.runtime.remember {
+                        prefsRepo.preferences.catch { emit(currentPrefs) }
+                    }.collectAsState(initial = currentPrefs)
+                    val clips by androidx.compose.runtime.remember {
+                        database.clipboardDao().observeAll().catch { emit(emptyList()) }
+                    }.collectAsState(initial = emptyList())
+                    val uvState by universalVoiceEngine.state.collectAsState()
+                    val voiceState by speechTts.voiceState.collectAsState()
+                    val micActive by speechTts.isMicActive.collectAsState()
+                    val ttsSpeaking by speechTts.isTtsSpeaking.collectAsState()
                 val isListening = micActive && !ttsSpeaking
                 val statusText = com.example.core.multimodal.voiceStatusLabel(voiceState, ttsSpeaking)
                 val darkTheme = when (prefs.darkModeOverride) {
@@ -916,6 +973,7 @@ class LipiInputMethodService :
 
                 val isAppLocked = AppLockSession.isCurrentlyLocked(prefs.isAppLockConfigured())
                 val appUnlocked by AppLockSession.unlocked.collectAsState()
+                val showMicBanner by needsMicPermissionBanner.collectAsState()
                 val effectiveClips = if (prefs.isAppLockConfigured() && !appUnlocked) emptyList() else clips
                 LipiAITheme(darkTheme = darkTheme, dynamicColor = prefs.dynamicColorEnabled) {
                     LipiKeyboardPanel(
@@ -930,12 +988,14 @@ class LipiInputMethodService :
                         modifier = Modifier.navigationBarsPadding(),
                         universalVoiceEngine = universalVoiceEngine,
                         isVaultLocked = isAppLocked && !appUnlocked,
+                        showMicPermissionBanner = showMicBanner,
+                        onGrantMicPermission = {
+                            openPermissionHostApp()
+                        },
                         onRequestUvMicStart = { insertIntoField ->
-                            val granted = androidx.core.content.ContextCompat.checkSelfPermission(
-                                this@LipiInputMethodService,
-                                android.Manifest.permission.RECORD_AUDIO
-                            ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+                            val granted = hasRecordAudioPermission()
                             if (granted) {
+                                needsMicPermissionBanner.value = false
                                 universalVoiceEngine.beginExplicitListening(
                                     hostPackageName = controller.state.value.hostPackageName,
                                     isPasswordProtected = controller.state.value.isPasswordProtected,
@@ -944,12 +1004,11 @@ class LipiInputMethodService :
                                     hostEpoch = controller.currentHostAttachEpoch()
                                 )
                             } else {
-                                controller.showInlineStatus("Grant Microphone permission in Sayan Keyboard app to use Universal Voice.")
+                                needsMicPermissionBanner.value = true
                                 universalVoiceEngine.stopSession(
                                     generateSummaryIfMeeting = false,
-                                    errorReason = "Microphone permission required. Opening Sayan Keyboard..."
+                                    errorReason = "Tap 'Grant Mic' to allow microphone access."
                                 )
-                                openPermissionHostApp()
                             }
                         },
                         onUpdatePrefs = { transform -> serviceScope.launch { prefsRepo.update(transform) } },
@@ -1001,21 +1060,29 @@ class LipiInputMethodService :
                         },
                         onPinClipboard = { item ->
                             serviceScope.launch(Dispatchers.IO) {
-                                database.clipboardDao().update(item.copy(isPinned = !item.isPinned))
+                                runCatching { database.clipboardDao().update(item.copy(isPinned = !item.isPinned)) }
                             }
                         },
                         onDeleteClipboard = { id ->
                             serviceScope.launch(Dispatchers.IO) {
-                                database.clipboardDao().deleteById(id)
+                                runCatching { database.clipboardDao().deleteById(id) }
                             }
                         },
                         onClearUnpinnedClipboard = {
                             serviceScope.launch(Dispatchers.IO) {
-                                database.clipboardDao().clearUnpinned()
+                                runCatching { database.clipboardDao().clearUnpinned() }
                             }
                         }
                     )
                 }
+            }
+            }
+        } catch (t: Throwable) {
+            Log.e("LipiIME", "ComposeView creation failed; returning safe fallback view", t)
+            android.widget.TextView(this).apply {
+                text = "Sayan Keyboard encountered a display error. Tap to reload."
+                setPadding(32, 48, 32, 48)
+                setOnClickListener { runCatching { setInputView(onCreateInputView()) } }
             }
         }
     }
@@ -1025,15 +1092,13 @@ class LipiInputMethodService :
         val effectiveInfo = info ?: activeEditorInfo
         activeEditorInfo = effectiveInfo
         bindViewTreeOwners(window?.window?.decorView)
-        if (lifecycleRegistry.currentState != Lifecycle.State.DESTROYED) {
-            if (!lifecycleRegistry.currentState.isAtLeast(Lifecycle.State.STARTED)) {
-                lifecycleRegistry.currentState = Lifecycle.State.STARTED
-            }
-            lifecycleRegistry.currentState = Lifecycle.State.RESUMED
-        }
+        setLifecycleStateSafely(Lifecycle.State.RESUMED)
 
+        if (hasRecordAudioPermission()) {
+            needsMicPermissionBanner.value = false
+        }
         serviceScope.launch(Dispatchers.IO) {
-            database.clipboardDao().deleteExpired(System.currentTimeMillis())
+            runCatching { database.clipboardDao().deleteExpired(System.currentTimeMillis()) }
         }
         val isPassword = EditorInputClassifier.isPasswordField(effectiveInfo?.inputType ?: 0)
         if (!isPassword && !AppLockSession.isCurrentlyLocked(currentPrefs.isAppLockConfigured())) {
@@ -1181,10 +1246,8 @@ class LipiInputMethodService :
     override fun onFinishInputView(finishingInput: Boolean) {
         super.onFinishInputView(finishingInput)
         cleanupInputSession()
-        if (lifecycleRegistry.currentState != Lifecycle.State.DESTROYED &&
-            lifecycleRegistry.currentState.isAtLeast(Lifecycle.State.RESUMED)
-        ) {
-            lifecycleRegistry.currentState = Lifecycle.State.STARTED
+        if (lifecycleRegistry.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+            setLifecycleStateSafely(Lifecycle.State.STARTED)
         }
     }
 
@@ -1195,24 +1258,21 @@ class LipiInputMethodService :
     }
 
     override fun onDestroy() {
+        MicPermissionResultBus.removeListener(micPermissionListener)
         if (screenOffReceiverRegistered) {
             runCatching { unregisterReceiver(screenOffReceiver) }
             screenOffReceiverRegistered = false
         }
         runCatching { clipboardManager?.removePrimaryClipChangedListener(clipListener) }
         if (::universalVoiceEngine.isInitialized) {
-            universalVoiceEngine.release()
+            runCatching { universalVoiceEngine.release() }
         }
         if (::speechTts.isInitialized) {
-            speechTts.release()
+            runCatching { speechTts.release() }
         }
-        if (lifecycleRegistry.currentState.isAtLeast(Lifecycle.State.CREATED) &&
-            lifecycleRegistry.currentState != Lifecycle.State.DESTROYED
-        ) {
-            lifecycleRegistry.currentState = Lifecycle.State.DESTROYED
-        }
-        store.clear()
-        serviceScope.cancel()
+        setLifecycleStateSafely(Lifecycle.State.DESTROYED)
+        runCatching { store.clear() }
+        runCatching { serviceScope.cancel() }
         super.onDestroy()
     }
 }

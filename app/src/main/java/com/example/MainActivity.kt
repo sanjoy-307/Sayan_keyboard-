@@ -1,12 +1,17 @@
 package com.example
 
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.os.Bundle
 import android.view.WindowManager
+import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
 import androidx.compose.foundation.layout.Box
 import androidx.compose.material3.CircularProgressIndicator
@@ -39,6 +44,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -79,22 +85,35 @@ private val studioTabs = listOf(
 class MainActivity : FragmentActivity() {
     private val hostViewModel: LipiStudioViewModel by viewModels()
     private var pendingShareIntent: Intent? = null
+    private val micPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        val msg = if (granted) {
+            "Microphone enabled! Switch back to your app to use Voice, Movie & Meeting modes."
+        } else {
+            "Microphone permission denied. Voice typing needs Mic access."
+        }
+        Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
         // STEP 1: Configure App Check with launch intent before any UI or Firebase operations
-        configureAppCheck(this, intent)
-        handleIncomingShareIntent(intent)
+        runCatching { configureAppCheck(this, intent) }
+        runCatching { handleIncomingShareIntent(intent) }
+        runCatching { maybePromptMicPermission(intent) }
 
-        enableEdgeToEdge()
+        runCatching { enableEdgeToEdge() }
         setContent {
             val viewModel: LipiStudioViewModel = hostViewModel
             val prefs by viewModel.preferences.collectAsStateWithLifecycle()
             val prefsLoaded by viewModel.prefsLoaded.collectAsStateWithLifecycle()
             val isUnlocked by viewModel.isAppUnlocked.collectAsStateWithLifecycle()
             val lockError by viewModel.appLockError.collectAsStateWithLifecycle()
-            val biometricStatus = AppLockManager.canAuthenticateBiometric(this@MainActivity)
+            val biometricStatus = remember(this@MainActivity) {
+                AppLockManager.canAuthenticateBiometric(this@MainActivity)
+            }
             val darkTheme = when (prefs.darkModeOverride) {
                 "DARK" -> true
                 "LIGHT" -> false
@@ -103,11 +122,13 @@ class MainActivity : FragmentActivity() {
 
             // Block screenshots, screen recording, and recents thumbnails whenever App Lock or Incognito is active.
             LaunchedEffect(prefs.isAppLockConfigured(), prefs.incognitoMode) {
-                val shouldSecure = prefs.isAppLockConfigured() || prefs.incognitoMode
-                if (shouldSecure) {
-                    window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-                } else {
-                    window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                runCatching {
+                    val shouldSecure = prefs.isAppLockConfigured() || prefs.incognitoMode
+                    if (shouldSecure) {
+                        window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                    } else {
+                        window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                    }
                 }
             }
 
@@ -164,6 +185,21 @@ class MainActivity : FragmentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         handleIncomingShareIntent(intent)
+        maybePromptMicPermission(intent)
+    }
+
+    private fun maybePromptMicPermission(intent: Intent?) {
+        if (intent?.getBooleanExtra(EXTRA_REQUEST_MIC_PERMISSION, false) != true) return
+        intent.removeExtra(EXTRA_REQUEST_MIC_PERMISSION)
+        val granted = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!granted) {
+            micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        } else {
+            Toast.makeText(this, "Microphone permission is already granted.", Toast.LENGTH_SHORT).show()
+        }
     }
 
     private fun handleIncomingShareIntent(intent: Intent?) {
@@ -188,6 +224,7 @@ class MainActivity : FragmentActivity() {
 
     companion object {
         private const val MAX_SHARED_INTENT_CHARS = 4_000
+        const val EXTRA_REQUEST_MIC_PERMISSION = "extra_request_mic_permission"
     }
 
     override fun onPause() {

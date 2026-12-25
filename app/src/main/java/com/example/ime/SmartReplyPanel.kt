@@ -90,8 +90,9 @@ fun ImeSmartReplySection(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .heightIn(max = 260.dp)
-            .verticalScroll(rememberScrollState()),
+            .heightIn(max = 280.dp)
+            .verticalScroll(rememberScrollState())
+            .padding(bottom = 10.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp)
     ) {
         // Context type toggle (SMS/Chat vs Email) + Paste Authorized Text button
@@ -306,41 +307,60 @@ fun ImeSmartReplySection(
                         .border(1.dp, palette.accent.copy(alpha = 0.55f), RoundedCornerShape(8.dp))
                         .testTag("ime_smart_reply_error")
                 ) {
-                    Column(modifier = Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Text(st.message, color = palette.accent, fontSize = 10.sp)
-                        if (BuildConfig.DEBUG && isAppCheckErr) {
-                            val token = remember(ctx) { readLocalAppCheckDebugToken(ctx) }
-                            if (!token.isNullOrBlank()) {
-                                Text(
-                                    "DEBUG: Register App Check token in Firebase Console.",
-                                    color = palette.textMuted,
-                                    fontSize = 9.sp
-                                )
+                    Column(modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(
+                                text = st.message,
+                                color = palette.accent,
+                                fontSize = 10.sp,
+                                lineHeight = 13.sp,
+                                modifier = Modifier.weight(1f)
+                            )
+                            if (uiState.smartReplySourceText.isNotBlank()) {
                                 OutlinedButton(
                                     onClick = {
-                                        val cm = ctx.getSystemService(ClipboardManager::class.java)
-                                        cm?.setPrimaryClip(ClipData.newPlainText("App Check Debug Token", token))
-                                        tokenCopied = true
+                                        onFeedback()
+                                        controller.generateSmartReplies()
                                     },
                                     contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                                    modifier = Modifier.minimumInteractiveComponentSize()
+                                    modifier = Modifier
+                                        .minimumInteractiveComponentSize()
+                                        .testTag("ime_smart_reply_retry_btn")
                                 ) {
-                                    Text(if (tokenCopied) "Token Copied" else "Copy Debug Token", color = palette.textPrimary, fontSize = 9.sp)
+                                    Text("Retry", color = palette.accent, fontSize = 10.sp, fontWeight = FontWeight.Bold)
                                 }
                             }
                         }
-                        if (uiState.smartReplySourceText.isNotBlank()) {
-                            OutlinedButton(
-                                onClick = {
-                                    onFeedback()
-                                    controller.generateSmartReplies()
-                                },
-                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                                modifier = Modifier
-                                    .minimumInteractiveComponentSize()
-                                    .testTag("ime_smart_reply_retry_btn")
-                            ) {
-                                Text("Retry", color = palette.accent, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                        if (BuildConfig.DEBUG && isAppCheckErr) {
+                            val token = remember(ctx) { readLocalAppCheckDebugToken(ctx) }
+                            if (!token.isNullOrBlank()) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Text(
+                                        "DEBUG: Register App Check token in Firebase Console.",
+                                        color = palette.textMuted,
+                                        fontSize = 9.sp,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    OutlinedButton(
+                                        onClick = {
+                                            val cm = ctx.getSystemService(ClipboardManager::class.java)
+                                            cm?.setPrimaryClip(ClipData.newPlainText("App Check Debug Token", token))
+                                            tokenCopied = true
+                                        },
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                        modifier = Modifier.minimumInteractiveComponentSize()
+                                    ) {
+                                        Text(if (tokenCopied) "Copied" else "Copy Token", color = palette.textPrimary, fontSize = 9.sp)
+                                    }
+                                }
                             }
                         }
                     }

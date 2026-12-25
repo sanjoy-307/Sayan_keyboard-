@@ -62,7 +62,11 @@ abstract class LipiDatabase : RoomDatabase() {
                 super.onCreate(db)
                 INSTANCE?.let { database ->
                     CoroutineScope(Dispatchers.IO).launch {
-                        seedDefaults(database)
+                        try {
+                            seedDefaults(database)
+                        } catch (t: Throwable) {
+                            android.util.Log.e("LipiDatabase", "Non-fatal seedDefaults failure", t)
+                        }
                     }
                 }
             }

@@ -76,8 +76,17 @@ class PrivacyBlockedAiException(message: String) : IllegalStateException(message
 
 class GeminiAiService(private val context: Context) {
 
-    private fun createGeneralModel(modelName: String, level: ThinkingLevel): GenerativeModel =
-        Firebase.ai.generativeModel(
+    private fun ensureFirebaseReady(): Boolean {
+        val ready = ensureFirebaseInitialized(context)
+        if (ready) {
+            configureAppCheck(context, null)
+        }
+        return ready
+    }
+
+    private fun createGeneralModel(modelName: String, level: ThinkingLevel): GenerativeModel {
+        ensureFirebaseReady()
+        return Firebase.ai.generativeModel(
             modelName = modelName,
             generationConfig = generationConfig {
                 thinkingConfig = thinkingConfig {
@@ -85,6 +94,7 @@ class GeminiAiService(private val context: Context) {
                 }
             }
         )
+    }
 
     private val hydrogenModel by lazy {
         createGeneralModel("gemini-4-hydrogen", ThinkingLevel.LOW)
@@ -114,6 +124,7 @@ class GeminiAiService(private val context: Context) {
     }
 
     private val primaryStructuredModel by lazy {
+        ensureFirebaseReady()
         Firebase.ai.generativeModel(
             modelName = "gemini-4-hydrogen",
             generationConfig = structuredConfig(ThinkingLevel.LOW)
@@ -150,6 +161,7 @@ class GeminiAiService(private val context: Context) {
     }
 
     private val primarySmartReplyModel by lazy {
+        ensureFirebaseReady()
         Firebase.ai.generativeModel(
             modelName = "gemini-3.5-flash-lite",
             generationConfig = smartReplyConfig(ThinkingLevel.MINIMAL)
@@ -157,6 +169,7 @@ class GeminiAiService(private val context: Context) {
     }
 
     private val imageModel by lazy {
+        ensureFirebaseReady()
         Firebase.ai.generativeModel(
             modelName = "gemini-nano-banana-2.1",
             generationConfig = generationConfig {
@@ -171,7 +184,8 @@ class GeminiAiService(private val context: Context) {
                 hydrogenModelSupplier = { hydrogenModel },
                 flashLiteModelSupplier = { flashLiteModel },
                 structuredHydrogenSupplier = { primaryStructuredModel },
-                smartReplyFlashLiteSupplier = { primarySmartReplyModel }
+                smartReplyFlashLiteSupplier = { primarySmartReplyModel },
+                firebaseReadySupplier = { ensureFirebaseReady() }
             ),
             isNetworkOnline = { isNetworkOnline() },
             policy = FallbackPolicy(
@@ -279,6 +293,8 @@ class GeminiAiService(private val context: Context) {
                 "TIMEOUT_ERROR: AI request timed out. Please try again."
             e is QuotaExceededException || Regex("\\b429\\b").containsMatchIn(lower) || "quota" in lower || "rate limit" in lower ->
                 "GEMINI_429_QUOTA: AI provider rate limit reached (429). Failing over when backups are available; retry shortly or use offline tools."
+            "default firebaseapp is not initialized" in lower || "no default options" in lower ->
+                "FIREBASE_NOT_CONFIGURED: Firebase config (app/google-services.json) is missing in this APK build. Rebuild from AI Studio or include app/google-services.json in GitHub."
             "app check" in lower || "appcheck" in lower || "attestation" in lower || Regex("\\b403\\b").containsMatchIn(lower) ->
                 "GEMINI_403_APPCHECK: AI blocked by Firebase App Check (403). Sideloaded debug builds must register their App Check debug token in Firebase Console or use an authorized release build."
             Regex("\\b401\\b").containsMatchIn(lower) || "unauthenticated" in lower || "api key" in lower ->

@@ -51,7 +51,8 @@ enum class KeyboardThemeId(val displayName: String) {
     GRADIENT("Gradient"),
     TRANSPARENT("Transparent"),
     DARK("Dark Onyx"),
-    LIGHT("Light Clean")
+    LIGHT("Light Clean"),
+    SUNSET_HORIZON("Sunset Horizon")
 }
 
 enum class UserOperatingMode(val label: String, val subtitle: String) {

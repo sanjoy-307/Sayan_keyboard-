@@ -354,7 +354,7 @@ class FullSystemAuditRegressionTest {
                 }
             }
             composeRule.onNodeWithTag("ime_perf_indicator").assertIsDisplayed()
-            composeRule.onNodeWithTag("key_space").assertTextContains("--", substring = true)
+            composeRule.onNodeWithTag("key_space").assertTextContains("English", substring = true)
             Shadows.shadowOf(Looper.getMainLooper()).idle()
         } finally {
             scope.cancel()

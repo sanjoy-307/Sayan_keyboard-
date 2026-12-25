@@ -74,6 +74,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
@@ -137,24 +138,31 @@ class LipiStudioViewModel(application: Application) : AndroidViewModel(applicati
     val appLockError: StateFlow<String?> = _appLockError.asStateFlow()
 
     val clipboardItems: StateFlow<List<ClipboardItemEntity>> = database.clipboardDao().observeAll()
+        .catch { emit(emptyList()) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val personalWords: StateFlow<List<PersonalWordEntity>> = database.personalWordDao().observeAll()
+        .catch { emit(emptyList()) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val knowledgeNotes: StateFlow<List<KnowledgeNoteEntity>> = database.knowledgeNoteDao().observeAll()
+        .catch { emit(emptyList()) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val memoryFacts: StateFlow<List<MemoryFactEntity>> = database.memoryFactDao().observeAll()
+        .catch { emit(emptyList()) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val profiles: StateFlow<List<KeyboardProfileEntity>> = database.keyboardProfileDao().observeAll()
+        .catch { emit(emptyList()) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val workflows: StateFlow<List<WorkflowRuleEntity>> = database.workflowRuleDao().observeAll()
+        .catch { emit(emptyList()) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val plugins: StateFlow<List<PluginExtensionEntity>> = database.pluginExtensionDao().observeAll()
+        .catch { emit(emptyList()) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val auditEntries: StateFlow<List<PrivacyAuditEntry>> = PrivacyAuditLog.entries
@@ -275,10 +283,12 @@ class LipiStudioViewModel(application: Application) : AndroidViewModel(applicati
         dictionary = dictionary,
         geminiAiService = geminiService,
         onLearnWord = { word ->
-            database.personalWordDao().upsertLearnedWord(
-                word = word,
-                languageCode = preferences.value.activeLayout.shortCode
-            )
+            runCatching {
+                database.personalWordDao().upsertLearnedWord(
+                    word = word,
+                    languageCode = preferences.value.activeLayout.shortCode
+                )
+            }
         },
         onLayoutChanged = { newLayout ->
             if (speechTts.isListening()) {
@@ -300,21 +310,25 @@ class LipiStudioViewModel(application: Application) : AndroidViewModel(applicati
     init {
         refreshImeStatus()
         viewModelScope.launch {
-            prefsRepo.preferences.collect { loaded ->
-                val isFirstEmission = !_prefsLoaded.value
-                _preferences.value = loaded
-                if (isFirstEmission) {
-                    val initiallyUnlocked = !loaded.isAppLockConfigured()
-                    _isAppUnlocked.value = initiallyUnlocked
-                    AppLockSession.setUnlocked(initiallyUnlocked)
-                    _prefsLoaded.value = true
+            prefsRepo.preferences
+                .catch { emit(KeyboardPreferences()) }
+                .collect { loaded ->
+                    val isFirstEmission = !_prefsLoaded.value
+                    _preferences.value = loaded
+                    if (isFirstEmission) {
+                        val initiallyUnlocked = !loaded.isAppLockConfigured()
+                        _isAppUnlocked.value = initiallyUnlocked
+                        AppLockSession.setUnlocked(initiallyUnlocked)
+                        _prefsLoaded.value = true
+                    }
                 }
-            }
         }
-        speechTts.initTts()
+        viewModelScope.launch(Dispatchers.Main.immediate) {
+            runCatching { speechTts.initTts() }
+        }
 
         viewModelScope.launch(Dispatchers.IO) {
-            database.clipboardDao().deleteExpired(System.currentTimeMillis())
+            runCatching { database.clipboardDao().deleteExpired(System.currentTimeMillis()) }
         }
 
         keyboardController.attachInputBridge(object : InputBridge {
@@ -482,7 +496,7 @@ class LipiStudioViewModel(application: Application) : AndroidViewModel(applicati
                                             putBoolean(android.content.ClipDescription.EXTRA_IS_SENSITIVE, true)
                                         }
                                     }
-                                    cm?.setPrimaryClip(clip)
+                                    runCatching { cm?.setPrimaryClip(clip) }
                                     copySandboxToEncryptedVault()
                                     keyboardController.showInlineStatus(if (sensitive) "Copied (masked in vault)." else "Copied text.")
                                 }
@@ -504,7 +518,7 @@ class LipiStudioViewModel(application: Application) : AndroidViewModel(applicati
                                             putBoolean(android.content.ClipDescription.EXTRA_IS_SENSITIVE, true)
                                         }
                                     }
-                                    cm?.setPrimaryClip(clip)
+                                    runCatching { cm?.setPrimaryClip(clip) }
                                     clearSandbox()
                                     keyboardController.showInlineStatus(if (sensitive) "Cut sensitive text (protected)." else "Cut text to clipboard.")
                                 }
@@ -578,25 +592,33 @@ class LipiStudioViewModel(application: Application) : AndroidViewModel(applicati
                             keyboardController.showInlineStatus("Opened Pro Tools.")
                         }
                         is VoiceCommand.OpenMovieMode -> {
+                            val hasMic = androidx.core.content.ContextCompat.checkSelfPermission(
+                                appContext,
+                                android.Manifest.permission.RECORD_AUDIO
+                            ) == android.content.pm.PackageManager.PERMISSION_GRANTED
                             val uvCur = universalVoiceEngine.state.value
                             if (uvCur.isMicActive || uvCur.isTranslatingChunk) {
                                 universalVoiceEngine.pauseSession()
                             }
                             universalVoiceEngine.selectScenario(
                                 scenario = UniversalVoiceScenario.MOVIE_VIDEO,
-                                hasMicPermission = true
+                                hasMicPermission = hasMic
                             )
                             keyboardController.setSubPanel(KeyboardSubPanel.UNIVERSAL_VOICE)
                             keyboardController.showInlineStatus("Opened Movie / Video translate mode.")
                         }
                         is VoiceCommand.OpenMeetingMode -> {
+                            val hasMic = androidx.core.content.ContextCompat.checkSelfPermission(
+                                appContext,
+                                android.Manifest.permission.RECORD_AUDIO
+                            ) == android.content.pm.PackageManager.PERMISSION_GRANTED
                             val uvCur = universalVoiceEngine.state.value
                             if (uvCur.isMicActive || uvCur.isTranslatingChunk) {
                                 universalVoiceEngine.pauseSession()
                             }
                             universalVoiceEngine.selectScenario(
                                 scenario = UniversalVoiceScenario.MEETING,
-                                hasMicPermission = true
+                                hasMicPermission = hasMic
                             )
                             keyboardController.setSubPanel(KeyboardSubPanel.UNIVERSAL_VOICE)
                             keyboardController.showInlineStatus("Opened Meeting mode.")

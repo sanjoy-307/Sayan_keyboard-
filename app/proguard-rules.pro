@@ -4,7 +4,9 @@
 -keepattributes SourceFile,LineNumberTable,*Annotation*,Signature,InnerClasses,EnclosingMethod
 
 # InputMethodService & Core Android Entry Points
+-keep public class com.example.SayanApplication { *; }
 -keep public class com.example.ime.LipiInputMethodService { *; }
+-keep public class com.example.ime.MicPermissionActivity { *; }
 -keep public class com.example.MainActivity { *; }
 
 # Keep AndroidX Room Entities, DAOs, and generated database implementations
@@ -16,6 +18,7 @@
 # Keep Firebase AI Logic & App Check serialization / reflection classes
 -keepclassmembers class com.example.core.ai.** { *; }
 -keepclassmembers class com.example.core.universalvoice.** { *; }
+-keepclassmembers class com.example.core.multimodal.** { *; }
 -keepclassmembers class com.example.core.language.** { *; }
 -keepclassmembers class com.example.core.security.** { *; }
 -keepclassmembers class com.example.core.platform.** { *; }

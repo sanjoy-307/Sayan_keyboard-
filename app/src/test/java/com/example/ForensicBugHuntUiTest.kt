@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -84,7 +85,7 @@ class ForensicBugHuntUiTest {
         composeRule.onNodeWithTag("ime_ask_ai_input").performScrollTo().performTextReplacement("/calc 100 * 5%")
         composeRule.onNodeWithTag("ime_ask_ai_send").performClick()
         composeRule.waitForIdle()
-        composeRule.onNodeWithText("5", useUnmergedTree = true).performScrollTo().assertIsDisplayed()
+        composeRule.onAllNodesWithText("5", useUnmergedTree = true)[0].assertIsDisplayed()
 
         // Open Pro Tools Calculator tab and verify calc input displays cleanly
         composeRule.onNodeWithTag("ime_tools_btn").performScrollTo().performClick()

@@ -43,7 +43,13 @@ class OfflineDictionaryEngine {
         "কথা" to 690, "বন্ধু" to 680, "সাথে" to 670, "থেকে" to 660, "জন্য" to 650,
         "সবাই" to 640, "নতুন" to 630, "দিয়ে" to 620, "করে" to 610, "ভালোবাসা" to 600,
         "আসসালামু" to 685, "আলাইকুম" to 680, "শুরু" to 590, "শেষ" to 580, "অবশ্যই" to 575,
-        "দয়া" to 570, "অফিস" to 565, "মিটিং" to 560, "রিপোর্ট" to 555
+        "দয়া" to 570, "অফিস" to 565, "মিটিং" to 560, "রিপোর্ট" to 555,
+        "স্বাধীনতা" to 550, "প্রযুক্তি" to 548, "কম্পিউটার" to 546, "শিক্ষা" to 544,
+        "প্রয়োজন" to 542, "ব্যবস্থা" to 540, "প্রশ্ন" to 538, "যুক্তাক্ষর" to 536,
+        "ভালোবাসি" to 534, "সায়ান" to 532, "পরিবার" to 530, "সমস্যা" to 528,
+        "সমাধান" to 526, "সিদ্ধান্ত" to 524, "গুরুত্বপূর্ণ" to 522, "আগামীকাল" to 520,
+        "অভিনন্দন" to 518, "শুভেচ্ছা" to 516, "অনুবাদ" to 514, "কিবোর্ড" to 512,
+        "মোবাইল" to 510, "ইন্টারনেট" to 508, "সফল" to 506, "বাংলায়" to 504
     )
 
     private val banglishCore = linkedMapOf(
@@ -172,7 +178,7 @@ class OfflineDictionaryEngine {
                 first in 0x08A0..0x08FF ||
                 first in 0xFB50..0xFDFF ||
                 first in 0xFE70..0xFEFF
-            KeyboardLayoutKind.BANGLA_PHONETIC,
+            KeyboardLayoutKind.BANGLA_PHONETIC -> first in 0x0980..0x09FF
             KeyboardLayoutKind.BANGLISH_HYBRID -> true
         }
     }
@@ -322,11 +328,40 @@ class OfflineDictionaryEngine {
 
         // Base pool is already sorted by frequency descending with pre-lowercased keys -> O(N) single pass, zero sort!
         val sortedPool = sortedPools[layout] ?: sortedEnglishPool
-        for (i in sortedPool.indices) {
-            val entry = sortedPool[i]
-            if (entry.lower.startsWith(qLower)) {
-                results.add(entry.word)
-                if (results.size >= limit) return results.toList()
+        if (layout == KeyboardLayoutKind.BANGLA_PHONETIC) {
+            // Prioritize Bangla-script words matching either the transliterated prefix or raw prefix.
+            val bnPrefix = BanglishTransliterator.transliterateWord(q)
+            if (bnPrefix.isNotBlank() && bnPrefix.any { it.code in 0x0980..0x09FF }) {
+                for (i in sortedBanglaPool.indices) {
+                    val entry = sortedBanglaPool[i]
+                    if (entry.word.startsWith(bnPrefix)) {
+                        results.add(entry.word)
+                        if (results.size >= limit) return results.toList()
+                    }
+                }
+            }
+            // Transliterate matching Banglish prefix entries into Bangla script so Avro suggestions stay Bangla-only.
+            for (i in sortedPool.indices) {
+                val entry = sortedPool[i]
+                if (entry.lower.startsWith(qLower)) {
+                    val candidate = if (entry.word.any { it.code in 0x0980..0x09FF }) {
+                        entry.word
+                    } else {
+                        BanglishTransliterator.transliterateWord(entry.word)
+                    }
+                    if (candidate.isNotBlank() && candidate.any { it.code in 0x0980..0x09FF }) {
+                        results.add(candidate)
+                        if (results.size >= limit) return results.toList()
+                    }
+                }
+            }
+        } else {
+            for (i in sortedPool.indices) {
+                val entry = sortedPool[i]
+                if (entry.lower.startsWith(qLower)) {
+                    results.add(entry.word)
+                    if (results.size >= limit) return results.toList()
+                }
             }
         }
 
@@ -354,7 +389,18 @@ class OfflineDictionaryEngine {
                 fuzzyHits.sortWith(compareBy<Triple<String, Int, Int>> { it.second }.thenByDescending { it.third })
             }
             for ((word, _, _) in fuzzyHits) {
-                results.add(word)
+                if (layout == KeyboardLayoutKind.BANGLA_PHONETIC) {
+                    val candidate = if (word.any { it.code in 0x0980..0x09FF }) {
+                        word
+                    } else {
+                        BanglishTransliterator.transliterateWord(word)
+                    }
+                    if (candidate.isNotBlank() && candidate.any { it.code in 0x0980..0x09FF }) {
+                        results.add(candidate)
+                    }
+                } else {
+                    results.add(word)
+                }
                 if (results.size >= limit) break
             }
         }

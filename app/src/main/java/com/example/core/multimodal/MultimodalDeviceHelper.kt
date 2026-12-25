@@ -10,6 +10,7 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.pdf.PdfRenderer
 import android.media.AudioAttributes
+import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
 import android.media.AudioFocusRequest
 import android.media.AudioManager
@@ -260,6 +261,10 @@ object VoiceCommandParser {
             .replace("কীবোর্ড", "কিবোর্ড")
             .replace("ই-মেইল", "ইমেইল")
             .replace("ক্লিয়ার", "ক্লিয়ার")
+            .replace("-টা", "টা")
+            .replace("-এ", " এ")
+            .replace("-এর", " এর")
+            .replace("-তে", " তে")
             .replace("\u200C", "")
             .replace("\u200D", "")
             .replace(multiSpaceRegex, " ")
@@ -430,9 +435,9 @@ object VoiceCommandParser {
                 trimmed in setOf("कैलकुलेटर खोलो", "कैलकुलेटर") -> VoiceCommand.OpenCalculator
                 trimmed in setOf("क्लिपबोर्ड खोलो", "क्लिपबोर्ड") -> VoiceCommand.OpenClipboard
                 trimmed in setOf("इमोजी खोलो", "इमोजी") -> VoiceCommand.OpenEmoji
-                trimmed in setOf("मीटिंग मोड चालू करो", "मीटिंग मोड खोलो", "मीटिंग शुरू करो", "मीटिंग ट्रांसलेट करो") -> VoiceCommand.OpenMeetingMode
-                trimmed in setOf("मूवी मोड चालू करो", "मूवी ट्रांसलेट करो", "वीडियो ट्रांसलेट करो", "मूवी अनुवाद करो") -> VoiceCommand.OpenMovieMode
-                trimmed in setOf("हिंदी में टाइप करो", "हिंदी कीबोर्ड चालू करो", "हिंदी कीबोर्ड करो", "हिंदी करो") -> VoiceCommand.SwitchHindi
+                trimmed in setOf("मीटिंग मोड चालू करो", "मीटिंग मोड खोलो", "मीटिंग शुरू करो", "मीटिंग ट्रांसलेट करो", "मीटिंग mode चालू करो") -> VoiceCommand.OpenMeetingMode
+                trimmed in setOf("मूवी मोड चालू करो", "मूवी ट्रांसलेट करो", "वीडियो ट्रांसलेट करो", "मूवी अनुवाद करो", "movie ट्रांसलेट करो", "मूवी mode चालू करो") -> VoiceCommand.OpenMovieMode
+                trimmed in setOf("हिंदी में टाइप करो", "हिंदी कीबोर्ड चालू करो", "हिंदी कीबोर्ड करो", "हिंदी करो", "हिंदी keyboard चालू करो") -> VoiceCommand.SwitchHindi
                 trimmed in setOf("अंग्रेजी में टाइप करो", "इंग्लिश में टाइप करो", "अंग्रेजी कीबोर्ड करो", "इंग्लिश करो") -> VoiceCommand.SwitchEnglish
                 trimmed in setOf("बंगाली में टाइप करो", "बांग्ला में टाइप करो", "बांग्ला करो") -> VoiceCommand.SwitchBangla
                 trimmed in setOf("अरबी में टाइप करो", "अरबी कीबोर्ड करो", "अरबी करो") -> VoiceCommand.SwitchArabic
@@ -671,26 +676,30 @@ object VoiceCommandParser {
         ) {
             return VoiceCommand.StartVoice
         }
-        // Meeting mode launch
-        if (!isNarrativeOrQuestion && wordCount <= 7 && (
+        // Meeting mode launch (including compound "Meeting mode চালু করে English-এ translate করো")
+        if (!isNarrativeOrQuestion && wordCount <= 10 && (
                 lower in setOf(
                     "meeting mode", "open meeting mode", "start meeting mode", "start meeting",
                     "meeting mode on", "meeting on", "turn on meeting mode", "turn on the meeting mode",
                     "start the meeting mode", "meeting mode chalu koro", "meeting chalu koro",
-                    "meeting translate", "meeting translate koro",
+                    "meeting translate", "meeting translate koro", "আমি meeting এ আছি", "আমি মিটিং এ আছি",
                     "meeting mode চালু করো", "meeting mode চালু কর", "meeting mode খোলো", "meeting mode অন করো", "meeting mode অন কর",
                     "meeting translate করো", "meeting translate কর", "meeting translation চালু করো",
                     "মিটিং মোড চালু করো", "মিটিং মোড চালু কর", "মিটিং মোড খোলো", "মিটিং মোড অন করো", "মিটিং মোড অন কর",
                     "মিটিং শুরু করো", "মিটিং শুরু কর", "মিটিং মোড শুরু করো",
                     "মিটিং ট্রান্সলেট করো", "মিটিং অনুবাদ করো", "মিটিং চালু করো", "মিটিং চালু কর",
                     "মিটিংটা চালু করো", "মিটিংটা চালু কর", "মিটিংটা অন কর", "মিটিংটা অন করো"
-                ) || Regex("""^(?:এই\s+)?(?:meeting|মিটিং)(?:টা)?(?:\s+(?:mode|মোড|translate|ট্রান্সলেট|translation|অনুবাদ))?\s+(?:চালু|শুরু|অন|ওপেন|খোলো|খুলো|করো|কর|করুন|chalu|on|open|start|koro|kor)(?:\s+(?:করো|কর|করুন|koro|kor))?$""").matches(lower)
+                ) ||
+                Regex("""^(?:এই\s+)?(?:meeting|মিটিং)(?:টা)?(?:\s+(?:mode|মোড|translate|ট্রান্সলেট|translation|অনুবাদ))?\s+(?:চালু|শুরু|অন|ওপেন|খোলো|খুলো|করো|কর|করুন|chalu|on|open|start|koro|kor)(?:\s+(?:করো|কর|করুন|koro|kor))?$""").matches(lower) ||
+                (Regex("""(?:meeting|মিটিং)\s+(?:mode|মোড)\s+(?:চালু\s+করে|অন\s+করে|start\s+kore|chalu\s+kore)""").containsMatchIn(lower) &&
+                    (lower.contains("translate") || lower.contains("ট্রান্সলেট") || lower.contains("অনুবাদ"))) ||
+                Regex("""^(?:আমি\s+)?(?:একটা\s+)?(?:meeting|মিটিং)\s*(?:এ|তে|e)\s+(?:আছি|যাব|বসলাম|achi)$""").matches(lower)
             )
         ) {
             return VoiceCommand.OpenMeetingMode
         }
         // Movie / Video mode launch & translate
-        if (!isNarrativeOrQuestion && wordCount <= 7 && (
+        if (!isNarrativeOrQuestion && wordCount <= 9 && (
                 lower in setOf(
                     "movie mode", "open movie mode", "start movie mode", "start the movie mode",
                     "video mode", "open video mode", "turn on movie mode", "turn on the movie mode",
@@ -704,8 +713,10 @@ object VoiceCommandParser {
                     "মুভি অনুবাদ করো", "মুভিটা অনুবাদ করো", "ভিডিও মোড চালু করো", "ভিডিও মোড অন করো",
                     "ভিডিও মোড খোলো", "ভিডিও ট্রান্সলেট করো", "ভিডিও অনুবাদ করো", "ভিডিওটা অনুবাদ করো",
                     "এই মুভিটা বাংলা\u09DF করে দাও", "মুভিটা বাংলা\u09DF করে দাও", "এই মুভিটা অনুবাদ করো",
-                    "এই মুভিটা ট্রান্সলেট করো", "এই ভিডিওটা বাংলা\u09DF করে দাও", "মুভিটা ট্রান্সলেট করো"
-                ) || Regex("""^(?:এই\s+)?(?:movie|video|মুভি|ভিডিও)(?:টা)?(?:\s+(?:mode|মোড|translate|ট্রান্সলেট|translation|অনুবাদ|বাংলা\u09DF|বাংলাতে|ইংরেজিতে))?\s+(?:চালু|শুরু|অন|ওপেন|খোলো|করে\s+দাও|করো|কর|করুন|chalu|on|open|start|koro|kor)(?:\s+(?:করো|কর|করুন|koro|kor))?$""").matches(lower)
+                    "এই মুভিটা ট্রান্সলেট করো", "এই ভিডিওটা বাংলা\u09DF করে দাও", "মুভিটা ট্রান্সলেট করো",
+                    "ভিডিওর কথা বাংলা\u09DF বুঝিয়ে দাও", "ভিডিওর কথা বাংলা\u09DF বুঝিয়ে দাও",
+                    "এই movieটা বাংলা\u09DF translate করো", "এই movieটা বাংলা\u09DF ট্রান্সলেট করো"
+                ) || Regex("""^(?:এই\s+)?(?:movie|video|মুভি|ভিডিও)(?:টা|র\s+কথা)?(?:\s+(?:mode|মোড|translate|ট্রান্সলেট|translation|অনুবাদ|বাংলা\u09DF|বাংলাতে|ইংরেজিতে))+(?:\s+(?:চালু|শুরু|অন|ওপেন|খোলো|করে\s+দাও|বুঝিয়ে\s+দাও|বুঝিয়ে\s+দাও|করো|কর|করুন|chalu|on|open|start|koro|kor))*$""").matches(lower)
             )
         ) {
             return VoiceCommand.OpenMovieMode
@@ -783,32 +794,39 @@ object VoiceCommandParser {
                 "banglay type koro", "banglay type kor", "bangla kore dao", "bangla koro",
                 "বাংলা\u09DF টাইপ করো", "বাংলা\u09DF টাইপ কর", "বাংলায় টাইপ করো", "বাংলায় টাইপ কর",
                 "বাংলাতে টাইপ করো", "বাংলা টাইপ করো", "বাংলা করে দাও", "বাংলা করো", "বাংলা কর",
-                "বাংলা\u09DF টাইপিং চালু কর", "বাংলা\u09DF টাইপিং চালু করো", "বাংলা টাইপিং চালু কর", "বাংলা টাইপিং চালু করো"
+                "বাংলা\u09DF টাইপিং চালু কর", "বাংলা\u09DF টাইপিং চালু করো", "বাংলা টাইপিং চালু কর", "বাংলা টাইপিং চালু করো",
+                "বাংলা\u09DF লিখতে চাই", "বাংলা\u09AF\u09BC লিখতে চাই", "বাংলাতে লিখতে চাই",
+                "বাংলা\u09DF লিখব", "বাংলা\u09AF\u09BC লিখব", "বাংলাতে লিখব",
+                "বাংলা\u09DF লিখবো", "বাংলা\u09AF\u09BC লিখবো", "বাংলাতে লিখবো",
+                "বাংলা keyboard চালু করো", "বাংলা keyboard চালু কর", "কিবোর্ডটা বাংলা করে দাও",
+                "বাংলা typing চালু করো", "বাংলা typing চালু কর"
             )
         ) {
             return VoiceCommand.SwitchBangla
         }
         if (!isNarrativeOrQuestion && wordCount <= 6 && lower in setOf(
                 "type in english", "switch to english", "english e type koro", "keyboard english koro",
-                "keyboard english করো", "english kore dao", "english koro",
+                "keyboard english করো", "english kore dao", "english koro", "make the keyboard english",
                 "ইংরেজিতে টাইপ করো", "ইংরেজি কিবোর্ড করো", "কিবোর্ড ইংরেজি করো", "কিবোর্ড ইংরেজি কর",
                 "ইংরেজি কিবোর্ডে যাও", "ইংরেজি করো", "ইংরেজি কর", "ইংরেজি করে দাও",
-                "english keyboard করো", "english keyboard koro"
+                "english keyboard করো", "english keyboard koro", "english keyboard চালু করো", "english keyboard চালু কর"
             )
         ) {
             return VoiceCommand.SwitchEnglish
         }
 
         // 8b. Language switch (English, Bangla, Banglish mixed phrases — exclude write/translate/narrative sentences)
-        val hasTranslateOrWrite = lower.contains("translate") || lower.contains("ট্রান্সলেট") || lower.contains("অনুবাদ") ||
-            Regex("""\b(likho|likhe|write|bolo|bolun|kotha|message|msg|kaj|pochondo)\b""").containsMatchIn(lower) ||
+        val hasTranslateOrWrite = isNarrativeOrQuestion ||
+            lower.contains("translate") || lower.contains("ট্রান্সলেট") || lower.contains("অনুবাদ") ||
+            Regex("""\b(likho|likhe|write|writing|paragraph|story|essay|article|about|bolo|bolun|kotha|message|msg|kaj|pochondo|learning|history|studying)\b""").containsMatchIn(lower) ||
+            Regex("""\b(i am|i'm|im|we are|was|were|been)\s+typing\b""").containsMatchIn(lower) ||
             lower.contains("লিখ") || lower.contains("মেসেজ") || lower.contains("কথা") ||
             lower.contains("করছি") || lower.contains("করছে") || lower.contains("করেছি") || lower.contains("করেছে") ||
             lower.contains("করব") || lower.contains("করি ") || lower.endsWith("করি") || lower.contains("করার")
         val mentionsSwitchOrActivate = Regex("""\b(switch|change|use|set|koro|kor|korun|jao|chalu|activate|keyboard|typing)\b""").containsMatchIn(lower) ||
             lower.contains("চালু") || lower.contains("যাও") || lower.contains("সুইচ") || lower.contains("কিবোর্ড") || lower.contains("টাইপিং") ||
             Regex("""(?:^|\s)(?:করো|করুন|কর|করে\s+দাও)(?=\s|$)""").containsMatchIn(lower)
-        val bnBoundaryNegationRegex = Regex("""^\S+(?:\s+(?:কিবোর্ড|keyboard|ভাষা|language))?\s+(?:na|not|noy|bad|skip|off|না|নয়|নয়|বাদ)(?=\s|$)""")
+        val bnBoundaryNegationRegex = Regex("""^\S+(?:\s+(?:কিবোর্ড|কিবোর্ডটা|keyboard|ভাষা|language|টাইপিং|typing))?(?:\s+(?:চাই|লাগবে|দরকার|করব|করতে\s+চাই|chai|lagbe|dorkar|korbo))?\s+(?:na|not|noy|bad|skip|off|nei|nai|না|নয়|নয়|নেই|নাই|বাদ|চাইনি)(?=\s|$)""")
         if (!hasTranslateOrWrite && mentionsSwitchOrActivate && lower.length <= 56) {
             val langCandidates = listOf(
                 VoiceCommand.SwitchBangla to listOf("bangla", "bengali", "বাংলা"),
@@ -1109,6 +1127,8 @@ private class AndroidSpeechRecognizerClient(
 
 class SpeechAndTtsManager(private val context: Context) {
 
+    enum class AudioRouteKind { SPEAKER, WIRED, BLUETOOTH }
+
     private val _voiceState = MutableStateFlow<VoiceUiState>(VoiceUiState.Idle)
     val voiceState: StateFlow<VoiceUiState> = _voiceState.asStateFlow()
 
@@ -1124,12 +1144,32 @@ class SpeechAndTtsManager(private val context: Context) {
     private val _ttsCompletionCounter = MutableStateFlow(0L)
     val ttsCompletionCounter: StateFlow<Long> = _ttsCompletionCounter.asStateFlow()
 
+    private val _audioRouteState = MutableStateFlow(AudioRouteKind.SPEAKER)
+    val audioRouteState: StateFlow<AudioRouteKind> = _audioRouteState.asStateFlow()
+
     private var speechRecognizer: SpeechRecognizerClient? = null
     private var tts: TextToSpeech? = null
-    private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val audioManager: AudioManager? = runCatching {
+        context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+    }.getOrNull()
     private val audioFocusLock = Any()
     private val ttsStateLock = Any()
     private var focusRequest: AudioFocusRequest? = null
+    private var audioDeviceCallbackRegistered = false
+    private val audioDeviceCallback = object : AudioDeviceCallback() {
+        override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>?) {
+            refreshAudioRouteState("added")
+        }
+
+        override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>?) {
+            refreshAudioRouteState("removed")
+        }
+    }
+
+    init {
+        registerAudioDeviceCallback()
+    }
 
     @Volatile
     private var ttsReady = false
@@ -1175,10 +1215,14 @@ class SpeechAndTtsManager(private val context: Context) {
     private var activeProcessingGeneration: Long = 0L
 
     private fun runOnMain(block: () -> Unit) {
-        if (Looper.myLooper() == Looper.getMainLooper()) {
-            block()
-        } else {
-            mainHandler.post(block)
+        try {
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                block()
+            } else {
+                mainHandler.post { runCatching(block) }
+            }
+        } catch (t: Throwable) {
+            VoicePipelineLog.record("VOICE_MAIN_POST_ERR", t.javaClass.simpleName)
         }
     }
 
@@ -1223,8 +1267,6 @@ class SpeechAndTtsManager(private val context: Context) {
 
     @Volatile
     private var pendingSpeak: PendingSpeech? = null
-
-    private val mainHandler = Handler(Looper.getMainLooper())
 
     private val silenceTimeoutRunnable = Runnable {
         val gen = activeSilenceGeneration
@@ -1405,23 +1447,69 @@ class SpeechAndTtsManager(private val context: Context) {
 
     fun isInPhoneCall(): Boolean = phoneCallChecker()
 
+    private fun registerAudioDeviceCallback() {
+        if (audioDeviceCallbackRegistered) return
+        runCatching {
+            val am = audioManager ?: return@runCatching
+            am.registerAudioDeviceCallback(audioDeviceCallback, mainHandler)
+            audioDeviceCallbackRegistered = true
+            refreshAudioRouteState("init")
+        }
+    }
+
+    private fun unregisterAudioDeviceCallback() {
+        if (!audioDeviceCallbackRegistered) return
+        runCatching {
+            audioManager?.unregisterAudioDeviceCallback(audioDeviceCallback)
+        }
+        audioDeviceCallbackRegistered = false
+    }
+
+    private fun refreshAudioRouteState(reason: String) {
+        val next = detectAudioRoute()
+        val prev = _audioRouteState.value
+        _audioRouteState.value = next
+        if (prev != next) {
+            VoicePipelineLog.record("BT_ROUTE_CHANGED", "$prev -> $next ($reason)")
+        }
+    }
+
+    private fun detectAudioRoute(): AudioRouteKind {
+        val am = audioManager ?: return AudioRouteKind.SPEAKER
+        return runCatching {
+            if (hasBluetoothAudioRoute()) {
+                AudioRouteKind.BLUETOOTH
+            } else {
+                val outputs = am.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+                val hasWired = outputs.any {
+                    it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+                        it.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
+                        it.type == AudioDeviceInfo.TYPE_USB_HEADSET
+                }
+                if (hasWired) AudioRouteKind.WIRED else AudioRouteKind.SPEAKER
+            }
+        }.getOrDefault(AudioRouteKind.SPEAKER)
+    }
+
     fun hasBluetoothAudioRoute(): Boolean {
         val am = audioManager ?: return false
-        val outputs = am.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
-        val inputs = am.getDevices(AudioManager.GET_DEVICES_INPUTS)
-        val isBtType: (AudioDeviceInfo) -> Boolean = { info ->
-            info.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
-                info.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
-                (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
-                    (info.type == AudioDeviceInfo.TYPE_BLE_HEADSET || info.type == AudioDeviceInfo.TYPE_BLE_SPEAKER))
-        }
-        val commDeviceBt = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            am.communicationDevice?.let(isBtType) == true
-        } else {
-            false
-        }
-        @Suppress("DEPRECATION")
-        return am.isBluetoothScoOn || commDeviceBt || outputs.any(isBtType) || inputs.any(isBtType)
+        return runCatching {
+            val outputs = am.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+            val inputs = am.getDevices(AudioManager.GET_DEVICES_INPUTS)
+            val isBtType: (AudioDeviceInfo) -> Boolean = { info ->
+                info.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                    info.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
+                    (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                        (info.type == AudioDeviceInfo.TYPE_BLE_HEADSET || info.type == AudioDeviceInfo.TYPE_BLE_SPEAKER))
+            }
+            val commDeviceBt = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                am.communicationDevice?.let(isBtType) == true
+            } else {
+                false
+            }
+            @Suppress("DEPRECATION")
+            am.isBluetoothScoOn || commDeviceBt || outputs.any(isBtType) || inputs.any(isBtType)
+        }.getOrDefault(false)
     }
 
     private fun requestAudioFocus(): Boolean {
@@ -1462,11 +1550,13 @@ class SpeechAndTtsManager(private val context: Context) {
 
     fun initTts() {
         if (tts != null) return
-        tts = TextToSpeech(context.applicationContext) { status ->
-            if (tts == null) return@TextToSpeech
-            ttsReady = (status == TextToSpeech.SUCCESS)
-            if (ttsReady) {
-                tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+        try {
+            tts = TextToSpeech(context.applicationContext) { status ->
+                if (tts == null) return@TextToSpeech
+                ttsReady = (status == TextToSpeech.SUCCESS)
+                if (ttsReady) {
+                    runCatching {
+                        tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                     override fun onStart(utteranceId: String?) {
                         val accepted = synchronized(ttsStateLock) {
                             if (utteranceId == null || activeUtteranceId == null || utteranceId != activeUtteranceId) {
@@ -1541,16 +1631,24 @@ class SpeechAndTtsManager(private val context: Context) {
                         VoicePipelineLog.record("TTS_ERROR", "code=$errorCode")
                     }
                 })
+                    }
+                }
+                val queued = pendingSpeak
+                pendingSpeak = null
+                if (ttsReady && queued != null) {
+                    speakImmediate(queued.text, queued.localeTag, queued.pitch, queued.speechRate, queued.voiceProfileName)
+                } else if (!ttsReady && queued != null) {
+                    _isTtsSpeaking.value = false
+                    VoicePipelineLog.record("TTS_ERROR", "Init failed (status=$status)")
+                    _voiceState.value = VoiceUiState.Error("Text-to-Speech engine failed to initialize.")
+                }
             }
-            val queued = pendingSpeak
+        } catch (t: Throwable) {
+            tts = null
+            ttsReady = false
             pendingSpeak = null
-            if (ttsReady && queued != null) {
-                speakImmediate(queued.text, queued.localeTag, queued.pitch, queued.speechRate, queued.voiceProfileName)
-            } else if (!ttsReady && queued != null) {
-                _isTtsSpeaking.value = false
-                VoicePipelineLog.record("TTS_ERROR", "Init failed (status=$status)")
-                _voiceState.value = VoiceUiState.Error("Text-to-Speech engine failed to initialize.")
-            }
+            _isTtsSpeaking.value = false
+            VoicePipelineLog.record("TTS_INIT_CRASH_PREVENTED", t.javaClass.simpleName)
         }
     }
 
@@ -1600,55 +1698,65 @@ class SpeechAndTtsManager(private val context: Context) {
             return
         }
         val engine = tts ?: return
-        val normalizedTag = if (localeTag.equals("bn-Latn", ignoreCase = true)) "en-US" else localeTag
-        val requested = Locale.forLanguageTag(normalizedTag)
-        var res = engine.setLanguage(requested)
-        if (res == TextToSpeech.LANG_MISSING_DATA || res == TextToSpeech.LANG_NOT_SUPPORTED) {
-            val baseLang = Locale.forLanguageTag(requested.language)
-            res = engine.setLanguage(baseLang)
-        }
-        if (res == TextToSpeech.LANG_MISSING_DATA || res == TextToSpeech.LANG_NOT_SUPPORTED) {
-            if (requested.language.equals("en", ignoreCase = true)) {
-                VoicePipelineLog.record("TTS_LOCALE_FALLBACK", "Requested=$normalizedTag unavailable, using en-US")
-                res = engine.setLanguage(Locale.US)
-            } else {
-                VoicePipelineLog.record("TTS_ERROR", "Missing voice data for $normalizedTag")
+        try {
+            val normalizedTag = if (localeTag.equals("bn-Latn", ignoreCase = true)) "en-US" else localeTag
+            val requested = Locale.forLanguageTag(normalizedTag)
+            var res = engine.setLanguage(requested)
+            if (res == TextToSpeech.LANG_MISSING_DATA || res == TextToSpeech.LANG_NOT_SUPPORTED) {
+                val baseLang = Locale.forLanguageTag(requested.language)
+                res = engine.setLanguage(baseLang)
+            }
+            if (res == TextToSpeech.LANG_MISSING_DATA || res == TextToSpeech.LANG_NOT_SUPPORTED) {
+                if (requested.language.equals("en", ignoreCase = true)) {
+                    VoicePipelineLog.record("TTS_LOCALE_FALLBACK", "Requested=$normalizedTag unavailable, using en-US")
+                    res = engine.setLanguage(Locale.US)
+                } else {
+                    VoicePipelineLog.record("TTS_ERROR", "Missing voice data for $normalizedTag")
+                    synchronized(ttsStateLock) { _ttsCompletionCounter.value = _ttsCompletionCounter.value + 1L }
+                    if (!isListening()) {
+                        _voiceState.value = VoiceUiState.Error("TTS voice data not installed for $normalizedTag. Install speech data in Android settings.")
+                    }
+                    return
+                }
+            }
+            if (res == TextToSpeech.LANG_MISSING_DATA || res == TextToSpeech.LANG_NOT_SUPPORTED) {
+                VoicePipelineLog.record("TTS_ERROR", "No usable TTS voice data")
                 synchronized(ttsStateLock) { _ttsCompletionCounter.value = _ttsCompletionCounter.value + 1L }
                 if (!isListening()) {
-                    _voiceState.value = VoiceUiState.Error("TTS voice data not installed for $normalizedTag. Install speech data in Android settings.")
+                    _voiceState.value = VoiceUiState.Error("TTS voice data unavailable for $normalizedTag.")
                 }
                 return
             }
-        }
-        if (res == TextToSpeech.LANG_MISSING_DATA || res == TextToSpeech.LANG_NOT_SUPPORTED) {
-            VoicePipelineLog.record("TTS_ERROR", "No usable TTS voice data")
-            synchronized(ttsStateLock) { _ttsCompletionCounter.value = _ttsCompletionCounter.value + 1L }
-            if (!isListening()) {
-                _voiceState.value = VoiceUiState.Error("TTS voice data unavailable for $normalizedTag.")
+            runCatching { selectPreferredVoice(engine, requested, voiceProfileName) }
+            engine.setPitch(pitch.coerceIn(0.6f, 1.8f))
+            engine.setSpeechRate(speechRate.coerceIn(0.6f, 2.0f))
+            requestAudioFocus()
+            val uttId = synchronized(ttsStateLock) {
+                "sayan_tts_${++ttsGeneration}_${System.currentTimeMillis()}".also { activeUtteranceId = it }
             }
-            return
-        }
-        selectPreferredVoice(engine, requested, voiceProfileName)
-        engine.setPitch(pitch.coerceIn(0.6f, 1.8f))
-        engine.setSpeechRate(speechRate.coerceIn(0.6f, 2.0f))
-        requestAudioFocus()
-        val uttId = synchronized(ttsStateLock) {
-            "sayan_tts_${++ttsGeneration}_${System.currentTimeMillis()}".also { activeUtteranceId = it }
-        }
-        VoicePipelineLog.record("TTS_SPEAK", "locale=$normalizedTag profile=${voiceProfileName ?: "default"} bt=${hasBluetoothAudioRoute()} len=${text.length}")
-        val speakRes = engine.speak(text, TextToSpeech.QUEUE_FLUSH, null, uttId)
-        if (speakRes == TextToSpeech.SUCCESS) {
-            synchronized(ttsStateLock) {
-                if (activeUtteranceId == uttId) _isTtsSpeaking.value = true
+            VoicePipelineLog.record("TTS_SPEAK", "locale=$normalizedTag profile=${voiceProfileName ?: "default"} bt=${hasBluetoothAudioRoute()} len=${text.length}")
+            val speakRes = engine.speak(text, TextToSpeech.QUEUE_FLUSH, null, uttId)
+            if (speakRes == TextToSpeech.SUCCESS) {
+                synchronized(ttsStateLock) {
+                    if (activeUtteranceId == uttId) _isTtsSpeaking.value = true
+                }
+            } else {
+                synchronized(ttsStateLock) {
+                    if (activeUtteranceId == uttId) activeUtteranceId = null
+                    _isTtsSpeaking.value = false
+                    _ttsCompletionCounter.value = _ttsCompletionCounter.value + 1L
+                }
+                abandonAudioFocus()
+                VoicePipelineLog.record("TTS_ERROR", "speak failed ($speakRes)")
             }
-        } else {
+        } catch (t: Throwable) {
             synchronized(ttsStateLock) {
-                if (activeUtteranceId == uttId) activeUtteranceId = null
+                activeUtteranceId = null
                 _isTtsSpeaking.value = false
                 _ttsCompletionCounter.value = _ttsCompletionCounter.value + 1L
             }
             abandonAudioFocus()
-            VoicePipelineLog.record("TTS_ERROR", "speak failed ($speakRes)")
+            VoicePipelineLog.record("TTS_SPEAK_ERR", t.javaClass.simpleName)
         }
     }
 
@@ -1677,7 +1785,7 @@ class SpeechAndTtsManager(private val context: Context) {
             _isTtsSpeaking.value = false
             active
         }
-        tts?.stop()
+        runCatching { tts?.stop() }
         if (!isListening()) abandonAudioFocus()
         if (wasSpeaking) {
             VoicePipelineLog.record("TTS_STOP", "Stopped")
@@ -1983,13 +2091,13 @@ class SpeechAndTtsManager(private val context: Context) {
             mainHandler.postDelayed(readyWatchdogRunnable, READY_WATCHDOG_MS)
             // CRITICAL: Do NOT call scheduleSilenceTimer() here — wait until speech is detected!
             recognizer.startListening(intent)
-        } catch (e: Exception) {
+        } catch (e: Throwable) {
             if (gen == listenGeneration) {
                 cancelAllTimers()
                 destroyRecognizer()
                 _isMicActive.value = false
                 _sessionPhase.value = VoiceSessionPhase.IDLE
-                VoicePipelineLog.record("MIC_EXCEPTION", e::class.simpleName ?: "Exception")
+                VoicePipelineLog.record("MIC_EXCEPTION", e::class.simpleName ?: "Throwable")
                 _voiceState.value = VoiceUiState.Error(e.localizedMessage ?: "Failed to start voice input.")
             }
         }
@@ -2068,6 +2176,7 @@ class SpeechAndTtsManager(private val context: Context) {
             preSpeechRetryCount = 0
             listenGeneration++
             stopSpeaking()
+            unregisterAudioDeviceCallback()
             runOnMain { destroyRecognizer() }
             abandonAudioFocus()
             _isMicActive.value = false

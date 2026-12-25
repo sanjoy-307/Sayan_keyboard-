@@ -15,6 +15,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.layout.ContentScale
@@ -233,6 +234,17 @@ fun paletteForTheme(id: KeyboardThemeId): KeyboardPalette = when (id) {
         textPrimary = Color(0xFF0F172A),
         textMuted = Color(0xFF475569)
     )
+    KeyboardThemeId.SUNSET_HORIZON -> KeyboardPalette(
+        boardBg = Color(0xFF0A4D43),
+        boardGradientEnd = Color(0xFF151218),
+        keyBg = Color(0x9E0F1F24),
+        specialKeyBg = Color(0xB80A161A),
+        accent = Color(0xFF34D399),
+        textPrimary = Color(0xFFFFFFFF),
+        textMuted = Color(0xFFDCEEEB),
+        borderColor = Color(0x2EFFFFFF),
+        useGradient = true
+    )
 }
 
 fun resolveKeyboardPalette(
@@ -282,6 +294,103 @@ fun BoxScope.KeyboardBackgroundLayer(
     }
 
     androidx.compose.foundation.layout.Box(modifier = bgModifier)
+
+    if (preferences.themeId == KeyboardThemeId.SUNSET_HORIZON &&
+        preferences.wallpaperPreset == WallpaperPreset.NONE &&
+        !preferences.useCustomAiTheme
+    ) {
+        Canvas(modifier = Modifier.matchParentSize()) {
+            val w = size.width
+            val h = size.height
+            // Atmospheric teal-to-amber-to-plum dusk sky
+            drawRect(
+                brush = Brush.verticalGradient(
+                    0.0f to Color(0xFF064B41),
+                    0.34f to Color(0xFF2E6B57),
+                    0.56f to Color(0xFFD98A54),
+                    0.78f to Color(0xFF2C1821),
+                    1.0f to Color(0xFF0F1316)
+                )
+            )
+            // Soft warm rising sun behind the central mountain ridge
+            val sunCenter = Offset(w * 0.30f, h * 0.42f)
+            drawCircle(
+                brush = Brush.radialGradient(
+                    colors = listOf(Color(0x66FFE066), Color(0x00FF9E44)),
+                    center = sunCenter,
+                    radius = h * 0.50f
+                ),
+                radius = h * 0.50f,
+                center = sunCenter
+            )
+            drawCircle(
+                brush = Brush.verticalGradient(
+                    colors = listOf(Color(0xFFF2D457), Color(0xFFE46D3D))
+                ),
+                radius = minOf(w, h) * 0.22f,
+                center = sunCenter
+            )
+            // Far coral ridge
+            val farRidge = Path().apply {
+                moveTo(0f, h * 0.58f)
+                lineTo(w * 0.14f, h * 0.49f)
+                lineTo(w * 0.32f, h * 0.55f)
+                lineTo(w * 0.54f, h * 0.36f)
+                lineTo(w * 0.72f, h * 0.46f)
+                lineTo(w * 0.88f, h * 0.39f)
+                lineTo(w, h * 0.48f)
+                lineTo(w, h)
+                lineTo(0f, h)
+                close()
+            }
+            drawPath(farRidge, color = Color(0xFFE05252).copy(alpha = 0.88f))
+            // Mid crimson-terracotta ridge
+            val midRidge = Path().apply {
+                moveTo(0f, h * 0.66f)
+                lineTo(w * 0.18f, h * 0.58f)
+                lineTo(w * 0.38f, h * 0.63f)
+                lineTo(w * 0.60f, h * 0.49f)
+                lineTo(w * 0.82f, h * 0.57f)
+                lineTo(w, h * 0.53f)
+                lineTo(w, h)
+                lineTo(0f, h)
+                close()
+            }
+            drawPath(midRidge, color = Color(0xFFB83A44).copy(alpha = 0.90f))
+            // Deep plum foreground ridge
+            val nearRidge = Path().apply {
+                moveTo(0f, h * 0.75f)
+                lineTo(w * 0.22f, h * 0.68f)
+                lineTo(w * 0.48f, h * 0.72f)
+                lineTo(w * 0.76f, h * 0.64f)
+                lineTo(w, h * 0.71f)
+                lineTo(w, h)
+                lineTo(0f, h)
+                close()
+            }
+            drawPath(nearRidge, color = Color(0xFF42232B).copy(alpha = 0.92f))
+            // Dark foreground valley scrim so bottom action row stays razor-sharp
+            val baseValley = Path().apply {
+                moveTo(0f, h * 0.83f)
+                lineTo(w * 0.28f, h * 0.79f)
+                lineTo(w * 0.64f, h * 0.84f)
+                lineTo(w, h * 0.78f)
+                lineTo(w, h)
+                lineTo(0f, h)
+                close()
+            }
+            drawPath(baseValley, color = Color(0xFF14191C).copy(alpha = 0.96f))
+            // Subtle top-bar & overall contrast tint for effortless reading of every glyph
+            drawRect(
+                brush = Brush.verticalGradient(
+                    0.0f to Color(0x55062621),
+                    0.18f to Color(0x18000000),
+                    0.82f to Color(0x28000000),
+                    1.0f to Color(0x6606090B)
+                )
+            )
+        }
+    }
 
     if (preferences.wallpaperPreset == WallpaperPreset.CUSTOM_PHOTO && preferences.localWallpaperPath.isNotBlank()) {
         val bitmap by produceState<Bitmap?>(initialValue = null, preferences.localWallpaperPath) {

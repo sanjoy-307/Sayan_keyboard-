@@ -24,6 +24,10 @@ private fun classifyFirebaseFailure(error: Throwable): AiFailureKind {
             else -> AiFailureKind.SERVER_UNAVAILABLE
         }
     }
+    val rawMsg = error.message.orEmpty().lowercase()
+    if (rawMsg.contains("default firebaseapp is not initialized") || rawMsg.contains("no default options")) {
+        return AiFailureKind.INVALID_CREDENTIALS
+    }
     return classifyThrowableFailure(error)
 }
 
@@ -40,16 +44,25 @@ class FirebaseGeminiProvider(
     override val supportedLanguages: Set<String> = SayanAiProviderRegistry.CORE_SUPPORTED_LANGUAGES,
     override val costTier: CostTier = CostTier.MEDIUM,
     private val textModelSupplier: () -> GenerativeModel,
-    private val structuredModelSupplier: (() -> GenerativeModel)? = null
+    private val structuredModelSupplier: (() -> GenerativeModel)? = null,
+    private val firebaseReadySupplier: () -> Boolean = { true }
 ) : SayanAiProvider {
 
     override fun isAuthorized(): Boolean = true
-    override fun isConfigured(): Boolean = true
+    override fun isConfigured(): Boolean = firebaseReadySupplier()
     override fun isLiveVerified(): Boolean = false
 
     override fun classifyFailure(error: Throwable): AiFailureKind = classifyFirebaseFailure(error)
 
     override suspend fun execute(request: SayanAiRequest): Result<String> {
+        if (!firebaseReadySupplier()) {
+            return Result.failure(
+                SayanAiException(
+                    AiFailureKind.INVALID_CREDENTIALS,
+                    "FIREBASE_NOT_CONFIGURED: FirebaseApp is not initialized in this process. Ensure app/google-services.json is configured and rebuild."
+                )
+            )
+        }
         return try {
             val useStructured = request.expectedJsonMode && structuredModelSupplier != null
             val model = if (useStructured) structuredModelSupplier.invoke() else textModelSupplier()
@@ -159,7 +172,8 @@ object SayanAiProviderRegistry {
         flashLiteModelSupplier: () -> GenerativeModel,
         structuredHydrogenSupplier: () -> GenerativeModel,
         smartReplyFlashLiteSupplier: () -> GenerativeModel,
-        extraAuthorizedProviders: List<SayanAiProvider> = emptyList()
+        extraAuthorizedProviders: List<SayanAiProvider> = emptyList(),
+        firebaseReadySupplier: () -> Boolean = { true }
     ): List<SayanAiProvider> {
         val geminiFullCaps = setOf(
             SayanAiCapability.TEXT,
@@ -193,7 +207,8 @@ object SayanAiProviderRegistry {
                 supportedLanguages = CORE_SUPPORTED_LANGUAGES,
                 costTier = CostTier.MEDIUM,
                 textModelSupplier = hydrogenModelSupplier,
-                structuredModelSupplier = structuredHydrogenSupplier
+                structuredModelSupplier = structuredHydrogenSupplier,
+                firebaseReadySupplier = firebaseReadySupplier
             ),
             FirebaseGeminiProvider(
                 id = "gemini-flash-lite",
@@ -204,7 +219,8 @@ object SayanAiProviderRegistry {
                 supportedLanguages = CORE_SUPPORTED_LANGUAGES,
                 costTier = CostTier.LOW,
                 textModelSupplier = flashLiteModelSupplier,
-                structuredModelSupplier = smartReplyFlashLiteSupplier
+                structuredModelSupplier = smartReplyFlashLiteSupplier,
+                firebaseReadySupplier = firebaseReadySupplier
             ),
             OpenAiCompatibleProvider(
                 id = "openai",
