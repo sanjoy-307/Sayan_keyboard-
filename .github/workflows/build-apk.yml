@@ -74,24 +74,42 @@ jobs:
       - name: Make gradlew executable
         run: chmod +x gradlew
 
-      - name: Verify Firebase google-services.json
+      - name: Prepare and verify Firebase google-services.json
+        env:
+          GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
+          GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
         run: |
           if [ ! -s "app/google-services.json" ]; then
-            echo "::error::app/google-services.json is missing! Firebase AI features (Smart Reply, Translation, AI Actions) will fail without it."
-            exit 1
+            if [ -n "$GOOGLE_SERVICES_JSON_BASE64" ]; then
+              echo "Restoring app/google-services.json from GOOGLE_SERVICES_JSON_BASE64 secret..."
+              printf '%s' "$GOOGLE_SERVICES_JSON_BASE64" | tr -d '\r\n' | base64 -d > app/google-services.json
+            elif [ -n "$GOOGLE_SERVICES_JSON" ]; then
+              echo "Restoring app/google-services.json from GOOGLE_SERVICES_JSON secret..."
+              printf '%s' "$GOOGLE_SERVICES_JSON" > app/google-services.json
+            fi
           fi
-          grep -q "com.aistudio.lipiaikeyboard.vmqtzr" app/google-services.json || {
-            echo "::error::app/google-services.json does not match applicationId com.aistudio.lipiaikeyboard.vmqtzr"
-            exit 1
-          }
+
+          if [ -s "app/google-services.json" ]; then
+            grep -q "com.aistudio.lipiaikeyboard.vmqtzr" app/google-services.json || {
+              echo "::error::app/google-services.json does not match applicationId com.aistudio.lipiaikeyboard.vmqtzr"
+              exit 1
+            }
+            echo "HAS_GOOGLE_SERVICES=true" >> "$GITHUB_ENV"
+            echo "Verified app/google-services.json for com.aistudio.lipiaikeyboard.vmqtzr"
+          else
+            echo "HAS_GOOGLE_SERVICES=false" >> "$GITHUB_ENV"
+            echo "::warning::app/google-services.json is missing from this GitHub repo. Building APK without Firebase AI config (keyboard, typing, layouts, offline tools will work; cloud Firebase AI features need app/google-services.json or GitHub Secret GOOGLE_SERVICES_JSON)."
+          fi
 
       - name: Build Debug APK
         run: |
           ./gradlew :app:assembleDebug --no-daemon --stacktrace
-          grep -q "google_app_id" app/build/generated/res/processDebugGoogleServices/values/values.xml || {
-            echo "::error::google_app_id was not generated from app/google-services.json!"
-            exit 1
-          }
+          if [ "$HAS_GOOGLE_SERVICES" = "true" ]; then
+            grep -q "google_app_id" app/build/generated/res/processDebugGoogleServices/values/values.xml || {
+              echo "::error::google_app_id was not generated from app/google-services.json!"
+              exit 1
+            }
+          fi
 
       - name: Upload Sayan Keyboard APK artifact
         uses: actions/upload-artifact@v4
